@@ -1,0 +1,204 @@
+# Lifepoint Beam
+
+A local light show. Phones scan a QR code and become lights that blink on the beat. The host sees every phone camera on one dashboard and controls the tempo and the light.
+
+It runs on your laptop. It needs no internet.
+
+## Run it
+
+```bash
+cd "Lifepoint Beam"
+npm install
+./make-cert.sh          # makes certs/ for this laptop's local address
+npm start
+```
+
+Or run it as an app, with its own window and no terminal:
+
+```bash
+npm run app
+```
+
+The app starts the server for you and closes it when you close the window. It needs no separate Node install.
+
+When the built app opens for the first time, macOS asks to let it find and connect to devices on your local network. Press **Allow**. Video from the phones needs this. If you miss the question, open **System Settings > Privacy & Security > Local Network** and turn on **Lifepoint Beam**, then quit and open the app again.
+
+Make a file you can copy to other computers:
+
+```bash
+CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist
+```
+
+The `.dmg` appears in `dist/` (for example `dist/Lifepoint Beam-0.3.3-arm64.dmg`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
+
+The build gives the app its own executable ID and a local network reason text. So macOS asks for permission for Lifepoint Beam alone, and shows the reason.
+
+On the first run, the app makes its own certificate, in the app's own folder under `~/Library/Application Support`.
+
+If a server is already running from `npm start`, the app uses it instead of starting a second one.
+
+Open the dashboard on the laptop at the address the terminal prints. Use the `http://` one:
+
+```
+http://192.168.2.25:8080/console
+```
+
+Put the laptop and all phones on the same Wi-Fi.
+
+## The dashboard
+
+**Left:** one tile per phone, with its live video. The dot is green when the video is connected. The small line shows the picture size, the frame rate and the clock error.
+
+**Right:** the controls.
+
+On a phone, the dashboard address shows only a dark screen with the app name. The dashboard is for the laptop. Phones join with the code, as below. A newer iPad says it is a Mac, so it gets the dashboard.
+
+- **Phones.** **Light only** turns off video from the phones. They still use the camera light, but they send no pictures, so the Wi-Fi stays free. Use this for many phones. **Light + video** turns the feeds back on. Keep that to a few phones.
+
+- **Video quality.** **Low** is 640x480 at 15 frames per second. **Medium** is 960x540 at 20. **High** is 1280x720 at 24. High looks best on the output, but it needs strong Wi-Fi. Start low and go up. If the Wi-Fi is slow, the phone sends fewer frames. It keeps the size you chose.
+
+- **Phone health.** A strip above the phones names the phones that need attention: offline, locked or in another app, not reporting, not clock synced, clock error over 40 ms, or using the screen light instead of the camera light. **Remove offline phones** takes every phone that is not connected out of the list. Active phones stay.
+
+- **Name and group.** Press **…** on a phone tile to give the phone a name and a group number. The name shows on the tile, on the program line and on the output. The group number (0 to 999) is the number the patterns use. Leave it empty to use the join order.
+
+- **Show check.** Press **Show check** in the top bar before the show. One panel checks eight things: laptop connection, Local Network permission, phone camera light, clock sync, video, output, join QR, and NDI. Each check shows **Pass** or **Fail**, what it found, and the next step. After you fix an item, press **Check again**. On a Mac, the installed app checks Local Network permission by testing a local network connection; if it is off, the panel shows how to open the setting and turn on Lifepoint Beam. In a web browser, the browser handles Local Network access. Video and NDI show **Fail** when they are off; skip those checks if you run a light-only show or do not use NDI.
+
+- **Host lock.** Press **Lock** in the top bar to set a PIN of 4 to 8 digits. Set the first PIN on the laptop itself. After that, another browser on the Wi-Fi must enter the PIN to open the dashboard, change the show or use the NDI feed. Phones still join and send video without the PIN. A wrong PIN makes the next try wait longer. The PIN is saved as a hash in the certificate folder, so it stays after a restart. Press **Locked** to remove the lock. If you forget the PIN, stop the server or app, delete `host-pin.json` from its `certs` folder, then start it again.
+
+- **Tempo.** Set the BPM with the buttons or the field. 120 BPM is one beat every 500 ms. The beat list follows the BPM and the length.
+- **Start beats** sends one start time and the whole beat list to every phone.
+- **Calibrate** makes every phone blink once per second for 20 seconds. Watch them together. If they match, the clocks are good.
+- **Stop** stops every phone, also a show that Follow clock started.
+- **Lighting.** **Flash length** sets how long each flash lasts: 1/8, 1/4, 1/2, 3/4 beat, one full beat, or a fixed time in ms. Beat lengths follow the BPM. With **Follow clock** on, they follow the MIDI clock tempo. **Flashes per beat** sets 1, 2 or 4 flashes in each beat. 2 and 4 split the beat into equal parts. Patterns use the beat number, so all flashes in a beat follow the same pattern. Auto uses the camera light where it works and the screen where it does not. Screen only makes every phone use its screen. **Blink all** is a quick test.
+- **MIDI clock.** Press **Connect MIDI** and choose an input. **Follow clock** makes the phones start on MIDI Start, stop on MIDI Stop, and follow the MIDI clock tempo. The BPM field and flash length follow the clock. Turn Follow clock off to use Start beats, Calibrate and the BPM field again. **Flash all phones on MIDI notes** makes every phone flash once for each Note On message from the selected input. It uses the Lighting flash length, with at least 80 ms.
+- **MIDI on a laptop browser.** Web MIDI needs a secure page. The desktop app works. In a browser, open `http://127.0.0.1:8080/console` on the laptop. The dashboard at the `192.168.…` address is not a secure page, so it cannot use MIDI. Phones never use MIDI.
+- **Beat list.** Open it to see or type the beat times, in milliseconds from the start. A typed list stays until you press Rebuild from BPM.
+
+**Flip camera** switches the program phone between its front and back camera. It works only when the phones send video, because the front camera usually has no light.
+
+**Fill screen** makes the picture fill the whole screen and crops the sides. Press it again for the whole picture with black bars. This also applies to NDI.
+
+**Output.** Click a tile to put that phone on the output. The tile gets a red border and a PROGRAM tag. **Open output window** opens a separate window with that feed, full screen. Open one window per screen and drag each one to the display you want. Click the window for fullscreen. **Clear** makes the output black.
+
+**Join QR on output.** Puts the join code on the main output, so people can scan it from the screen. **Corner** keeps the feed and puts the code in a small white card. Choose where the card goes (**Bottom right**, **Bottom left**, **Top right**, or **Top left**), its **Size** (**Small**, **Medium**, or **Large**), and its **Caption** (clear the caption for no text). Turn on **Show web address under the code** to put the join address below the caption. **Full screen** replaces the feed with a large code. Corner and full screen show on every output window and on NDI. Choose **Off** to go back to the feed alone.
+
+Phones still need the certificate first, one time each. That code is in **Add phones**.
+
+**NDI.** Press **Start** next to NDI to publish the program feed as an NDI source called `Lifepoint Beam`. Any NDI receiver on the network sees it: NDI Studio Monitor, OBS, vMix, a switcher. Press **Stop** to remove it. NDI keeps running when you minimize or hide the dashboard window, so you can leave the output on the screen.
+
+The picture is 1280x720 at 25 frames per second. The phone picture usually sits in the middle with black bars at the sides, unless **Fill screen** is on. The row shows the frame count, so you can see it is running.
+
+NDI needs a native library. `npm install` puts it in place (the `grandi` package, with prebuilt files for this Mac). If it is missing, the row says `NDI not available`.
+
+A web page cannot send NDI by itself. The dashboard draws the program feed, turns each picture into a JPEG and sends it to the local server, and the server publishes it. One picture is about 60 KB instead of 3.7 MB of raw pixels, so the cost is small.
+
+NDI only runs while the dashboard page is open. When you close the page, the source stops after 3 seconds. If the page stops sending pictures for 5 seconds, the source also stops, so a frozen frame never stays on the network. A page reload keeps the source, because the page reconnects within the 3 seconds.
+
+**Add phones** opens the one QR code that sets up a phone.
+
+## Add a phone
+
+One code does the whole setup. Scan it and the page walks you through:
+
+1. **Install the certificate.** One tap downloads it.
+2. **Turn it on.** On iPhone this is Settings > General > About > Certificate Trust Settings. Android trusts it after the install.
+3. **Open the light show.** The page checks that the secure show page opens. If it does not open yet, it says why: the certificate is not trusted yet, or the phone cannot reach the laptop. Fix that step, then press **Check again**. Once it opens, the page goes to the show by itself.
+
+Then allow the camera. The show page starts by itself and shows only a dark screen with the app name. Keep it open and unlocked. If the camera is blocked or busy, one button on the screen says what to do.
+
+You do this once per phone. After that, the same code opens the show straight away, with no steps.
+
+The certificate is tied to the laptop address. If the laptop gets a new address, the app and the server make a new server certificate for that address under the same local authority. Phones that already installed the authority keep working. Run `./make-cert.sh` again only if the certificate folder is missing or you want a new authority; then install the new code on the phones again.
+
+If you want no setup at all, use a real domain name that points at the laptop address, with a real certificate from a public authority. Put that certificate in `certs/` as `server.crt` and `server.key`, and the phones will trust it with no install.
+
+## Show controls
+
+**Tap tempo.** Press **Tap tempo** on each beat of the song. The BPM follows your taps. A pause of more than 2.5 seconds starts a new count, so a wrong tap is easy to fix.
+
+**Pattern.** Sets how the phones blink together:
+
+- **All**: every phone blinks on every beat.
+- **Alternate**: every second phone blinks, then the other half.
+- **Rolling**: groups of phones take turns, two beats on and two beats off.
+- **Random**: each phone picks its own beats, so the crowd sparkles.
+
+Each phone gets a number when it joins, and the pattern uses that number. A phone that rejoins gets a new number. You can set a **group number** on the dashboard for a phone; the pattern then uses that group number instead. Phones with the same group number blink together. A group change works at once, also in the middle of a show.
+
+The number is the group or join order, not the place in the room. So a pattern makes groups take turns. It cannot move light across the room. If you want light to travel, give the phones group numbers in the order you want, or join them in that order.
+
+**Screen colour.** White, warm, red or blue. This works in **Screen only** mode. The camera light is always white.
+
+Pattern and colour apply at once, also to phones that join later.
+
+## How the sync works
+
+Each phone asks the laptop for the time several times and keeps the fastest answer. That gives the difference between the phone clock and the laptop clock. Phones sync again every 10 seconds, and once more just before each show.
+
+The tile shows `±.. ms`. A small number means a good connection. Above 40 ms, move the phone closer to the router.
+
+A phone that cannot use the camera light blinks with its screen instead. If the camera light stops working during a show, the phone switches to the screen for the rest of the show.
+
+If flashes are dropped, raise the flash length, for example to 1/2 beat or a fixed 200 ms. Some phones cannot switch the camera light faster than about 5 times a second. With Follow clock on, the phones lock to the next MIDI beat after Start and swap future beats when the tempo changes. The lead is 200 ms, so the beat that is on now is never cut off.
+
+A hidden page stops blinking. The phone must stay open and unlocked during a show. Beats that pass while the page is hidden are skipped.
+
+## Limits
+
+- Phone video depends on the phone and the Wi-Fi. Low is 640x480 at 15 frames per second. High is 1280x720 at 24. The picture also costs more Wi-Fi at High: up to 4 Mbit each second for each phone.
+- There is no audio. The laptop plays the song.
+- If a phone cannot connect at all, check that the Wi-Fi network does not block devices from seeing each other. Many guest networks do.
+- On a Mac, the app must have Local Network permission to get video from the phones. If the tiles say no video, open **System Settings > Privacy & Security > Local Network** and turn on **Lifepoint Beam**. Then quit and open the app again.
+
+## How many phones
+
+**Light only: hundreds.** With Start beats, the server sends one small message per show, and each phone runs its own clock. There is almost no traffic. With Follow clock on, the dashboard sends a small window of beats to every phone about every 0.45 seconds. That is about 2.2 short messages each second for each phone, or about 440 each second for 200 phones. The dashboard shows one short row per phone in this mode, so 200 phones fit on one screen. A test with 200 phones joined in 36 ms, and their reports reached the dashboard as one list update.
+
+**Light + video: a few dozen.** One phone sends up to 1.2 Mbit each second on Low, and up to 4 Mbit on High. So thirty phones at Low is about 36 Mbit each second going up into the Wi-Fi, and every phone needs a strong signal at the same time. Use more than one access point and the 5 GHz band. On High, keep it to a handful of phones. Test before the show.
+
+**Screen only** also helps. In that mode the phone does not open the camera at all, so there is no camera permission question and less battery use. The screen blinks instead.
+
+## Tests
+
+```bash
+npm test
+```
+
+This starts its own server on ports 19080 and 19443 with a temporary certificate folder, then runs a fake camera in the desktop app. It does not touch your show, your settings or your host PIN. It checks:
+
+- The macOS build helper gives the packaged app its own executable UUID, so macOS can ask for Local Network access for Lifepoint Beam alone.
+- The phone page shows only the app name, starts the camera with no tap, and has no old hidden controls.
+- Low sends 640x480 from the first frame on two fresh phones. Medium is 960x540 and High is 1280x720.
+- The camera flip and a dashboard reload keep the video.
+- Names and groups show on the tile, and the program name follows.
+- A group number changes which beats the phone blinks on in the Alternate pattern.
+- Beat flash lengths and fixed flash times show in the hint. Two flashes per beat land in the right windows, and patterns still change on beats.
+- A fake MIDI input measures clock tempo, follows MIDI Start and Stop, follows a live tempo change, flashes all phones on MIDI notes, and gives back the manual controls when Follow clock is turned off. The new MIDI routes also need the host PIN when locked.
+- When the laptop address changes, the server renews the phone certificate for the new address under the same local authority.
+- The health strip shows offline, hidden, unsynced, clock error and screen-light phones. **Remove offline phones** clears them.
+- The setup page opens the show when the phone trusts the certificate, and explains the two failure reasons: the certificate is not trusted yet, or the laptop cannot be reached.
+- The dashboard offers off, corner and full screen join QR, plus corner place, size, caption and web address options. **Open output window** opens a real output window that shows the selected corner QR and keeps the feed visible, follows the corner options and a switch to full screen, hides the QR when set to Off, and keeps a long caption inside the card.
+- **Show check** lists all eight checks with Pass or Fail and a next step. It reports a blocked Local Network permission with a fix action, passes when phones, video, output, QR and NDI are ready, and fails cleanly with no phones. It fails for a loopback-only laptop address, screen-light or unsynced phones, weak clocks, video that does not arrive, a missing picture on the output, Join QR with no place to show it, and NDI with stalled frames.
+- The Local Network check reads the Mac default route, does not trust a VPN tunnel for the answer, and maps blocked, refused, timeout and no-network errors to the right result.
+- The host PIN locks other browsers and the NDI socket, refuses a wrong PIN, slows down repeated guesses, opens with the right one, and can be removed. The PIN file holds a hash, not the digits.
+- NDI keeps sending pictures at full speed while the dashboard window is hidden and while the join QR is shown. NDI frames also draw the corner QR in the chosen corner and size.
+
+It prints one PASS or FAIL line per check and ends with the count. It takes about a minute.
+
+The Electron tests were made for this Mac. The MIDI checks use a fake MIDI input in the dashboard page; test with your real MIDI device too before the show. A real phone is still the best check for the camera and the certificate steps.
+
+## Files
+
+```
+make-cert.sh        makes the local certificate
+server.mjs          the two servers (http 8080, https 8443)
+electron/main.cjs   the desktop app window
+electron/local-network.cjs  the macOS Local Network check
+public/console.*    the host dashboard
+public/qr-options.js  shared join QR choices
+public/join.*       the phone page
+public/setup.*      the one-scan setup page
+public/out.*        the output window
+test/               the saved fake-camera checks: npm test
+certs/              made by make-cert.sh, not in git
+```

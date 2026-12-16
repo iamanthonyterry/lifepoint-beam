@@ -1,0 +1,1123 @@
+// Lifepoint Beam - Phase 0 capability test.
+// Two servers:
+//   http  :8080  console on the laptop (no certificate warning) + certificate install page
+//   https :8443  phone page (phones need https before they give camera access)
+// The server passes only small text messages. Video goes phone -> laptop browser directly.
+
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { X509Certificate, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+import sharp from 'sharp';
+import { WebSocketServer } from 'ws';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(HERE, 'public');
+// The desktop app keeps its certificates in the user data folder, outside the
+// app bundle, so it can write them.
+const CERT_DIR = process.env.BEAM_CERT_DIR || path.join(HERE, 'certs');
+const HTTP_PORT = Number(process.env.PORT_HTTP || 8080);
+const HTTPS_PORT = Number(process.env.PORT_HTTPS || 8443);
+const LAN_IP = pickIp();
+const scrypt = promisify(scryptCallback);
+
+// Addresses that belong to this laptop. The first host PIN may only be set from
+// one of them, so a guest on the Wi-Fi cannot lock the dashboard first.
+const LOCAL_ADDRS = new Set(['127.0.0.1', '::1']);
+for (const addrs of Object.values(os.networkInterfaces())) {
+  for (const a of addrs || []) if (a.family === 'IPv4') LOCAL_ADDRS.add(a.address);
+}
+
+const CLIENTS = new Map(); // id -> { id, ua, platform, caps, res|null, seen, index, name, group }
+const CONSOLES = new Set(); // open console event streams
+
+// ---------- host PIN ----------
+// The host can lock the dashboard with a PIN. The PIN is kept as a salted hash
+// in the certificate folder, so it stays after a restart. Unlocking gives this
+// browser a cookie. While a PIN is set, every control route checks the cookie.
+const PIN_FILE = process.env.BEAM_PIN_FILE || path.join(CERT_DIR, 'host-pin.json');
+const hostAuth = { salt: '', hash: '', tokens: new Set() };
+
+try {
+  const saved = JSON.parse(await readFile(PIN_FILE, 'utf8'));
+  if (typeof saved?.salt === 'string' && typeof saved?.hash === 'string') {
+    hostAuth.salt = saved.salt;
+    hostAuth.hash = saved.hash;
+  }
+} catch {
+  /* no PIN set yet */
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const at = part.indexOf('=');
+    if (at < 1) continue;
+    const key = part.slice(0, at).trim();
+    try {
+      out[key] = decodeURIComponent(part.slice(at + 1).trim());
+    } catch {
+      out[key] = part.slice(at + 1).trim();
+    }
+  }
+  return out;
+}
+
+function isHost(req) {
+  if (!hostAuth.hash) return true;
+  const token = parseCookies(req).beam_host;
+  return Boolean(token && hostAuth.tokens.has(token));
+}
+
+function isLocalRequest(req) {
+  const addr = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  return LOCAL_ADDRS.has(addr);
+}
+
+function grantHost(res) {
+  const token = randomBytes(24).toString('hex');
+  hostAuth.tokens.add(token);
+  if (hostAuth.tokens.size > 100) hostAuth.tokens.delete(hostAuth.tokens.values().next().value);
+  res.setHeader('Set-Cookie', `beam_host=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`);
+}
+
+function closeConsoles() {
+  for (const res of CONSOLES) {
+    try {
+      res.end();
+    } catch {
+      /* already gone */
+    }
+  }
+  CONSOLES.clear();
+}
+
+async function setHostPin(pin) {
+  hostAuth.tokens.clear();
+  if (!pin) {
+    hostAuth.salt = '';
+    hostAuth.hash = '';
+    try {
+      await unlink(PIN_FILE);
+    } catch {
+      /* no file */
+    }
+    return;
+  }
+  const salt = randomBytes(16).toString('hex');
+  hostAuth.salt = salt;
+  hostAuth.hash = (await scrypt(String(pin), salt, 32)).toString('hex');
+  await writeFile(PIN_FILE, JSON.stringify({ salt, hash: hostAuth.hash }), { mode: 0o600 });
+  closeConsoles();
+  closeNdiSockets();
+}
+
+async function pinMatches(pin) {
+  if (!hostAuth.hash) return false;
+  const fromPin = await scrypt(String(pin), hostAuth.salt, 32);
+  const saved = Buffer.from(hostAuth.hash, 'hex');
+  return saved.length === fromPin.length && timingSafeEqual(saved, fromPin);
+}
+
+// One PIN guess at a time, with a longer wait after each wrong guess. A burst
+// of parallel guesses therefore cannot skip the delay.
+let unlockQueue = Promise.resolve();
+let failedUnlocks = 0;
+let lastUnlockAt = 0;
+
+function tryUnlock(pin) {
+  const run = unlockQueue.then(async () => {
+    if (Date.now() - lastUnlockAt > 5 * 60 * 1000) failedUnlocks = 0;
+    lastUnlockAt = Date.now();
+    if (failedUnlocks > 0) {
+      const wait = Math.min(4000, 350 * 2 ** (failedUnlocks - 1));
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    const ok = await pinMatches(pin);
+    if (ok) {
+      failedUnlocks = 0;
+      return true;
+    }
+    failedUnlocks = Math.min(failedUnlocks + 1, 6);
+    return false;
+  });
+  unlockQueue = run.catch(() => {});
+  return run;
+}
+
+// Settings the host sets once and every phone follows, including phones that join later.
+// video: 'off' is the default. Phones still open the camera to use the light, but
+// they send no video, so the Wi-Fi stays free for many phones.
+const settings = { lightMode: 'auto', video: 'off', pattern: 'all', color: 'white', quality: 'low' };
+
+// Each phone gets a number when it joins. The patterns use it, so phones next to
+// each other do not always blink at the same time.
+let nextIndex = 1;
+const PATTERNS = ['all', 'alternate', 'rolling', 'random'];
+
+// Video presets. The phone asks its camera for this size, and the link carries
+// at most this much picture each second. Keep these numbers in order: they are
+// 640x480, 960x540 and 1280x720.
+// The bitrate is what the size needs, not less: a low cap makes the phone send a
+// smaller picture than asked for.
+const QUALITIES = {
+  low: { width: 640, height: 480, fps: 15, bitrate: 1_200_000 },
+  medium: { width: 960, height: 540, fps: 20, bitrate: 2_500_000 },
+  high: { width: 1280, height: 720, fps: 24, bitrate: 4_000_000 },
+};
+const COLORS = ['white', 'warm', 'red', 'blue'];
+
+// ---------- NDI output ----------
+// NDI needs a native library, so a web page cannot send it alone. The dashboard
+// draws the program feed into a canvas and sends the pixels here over a socket.
+// This server hands them to the NDI library, which publishes them on the network.
+
+const ndi = {
+  grandi: null,
+  sender: null,
+  available: false,
+  on: false,
+  name: 'Lifepoint Beam',
+  width: 0,
+  height: 0,
+  fps: 25,
+  frames: 0,
+  bytes: 0,
+  startedAt: 0,
+  lastFrameAt: 0,
+  error: '',
+  latest: null,
+  loop: null,
+  sending: false,
+  decoding: false,
+};
+
+async function loadNdi() {
+  if (ndi.grandi) return ndi.grandi;
+  try {
+    const mod = await import('grandi');
+    const grandi = mod.default;
+    if (!grandi.isSupportedCPU()) throw new Error('NDI is not supported on this computer');
+    grandi.initialize();
+    ndi.grandi = grandi;
+    ndi.available = true;
+    ndi.error = '';
+    return grandi;
+  } catch (err) {
+    ndi.available = false;
+    ndi.error = String(err?.message || err);
+    return null;
+  }
+}
+
+async function sendLatestFrame() {
+  if (!ndi.sender) return;
+  // If the dashboard stops sending pictures, stop the source. A frozen frame on
+  // the network is worse than no source.
+  if (ndi.lastFrameAt && Date.now() - ndi.lastFrameAt > 5000) {
+    stopNdi();
+    return;
+  }
+  if (!ndi.latest || ndi.sending) return;
+  ndi.sending = true;
+  const { width, height, data } = ndi.latest;
+  try {
+    await ndi.sender.video({
+      xres: width,
+      yres: height,
+      frameRateN: ndi.fps,
+      frameRateD: 1,
+      pictureAspectRatio: width / height,
+      fourCC: ndi.grandi.FourCC.RGBA,
+      frameFormatType: ndi.grandi.FrameType.Progressive,
+      lineStrideBytes: width * 4,
+      data,
+    });
+    ndi.frames += 1;
+  } catch (err) {
+    ndi.error = String(err?.message || err);
+  } finally {
+    ndi.sending = false;
+  }
+}
+
+function ndiLoop() {
+  clearInterval(ndi.loop);
+  ndi.loop = setInterval(sendLatestFrame, Math.round(1000 / ndi.fps));
+}
+
+async function startNdi() {
+  const grandi = await loadNdi();
+  if (!grandi) return { ok: false, error: ndi.error || 'NDI is not available' };
+  if (ndi.sender) return { ok: true, name: ndi.sender.sourceName() };
+  // A new start cancels the delayed stop from an earlier closed dashboard socket.
+  clearTimeout(ndiStopTimer);
+  ndiStopTimer = null;
+  try {
+    ndi.sender = await grandi.send({ name: ndi.name, clockVideo: false });
+    ndi.on = true;
+    ndi.frames = 0;
+    ndi.bytes = 0;
+    ndi.startedAt = Date.now();
+    ndi.lastFrameAt = Date.now();
+    ndi.error = '';
+    ndiLoop();
+    return { ok: true, name: ndi.sender.sourceName() };
+  } catch (err) {
+    ndi.error = String(err?.message || err);
+    ndi.on = false;
+    return { ok: false, error: ndi.error };
+  }
+}
+
+function stopNdi() {
+  clearInterval(ndi.loop);
+  ndi.loop = null;
+  clearTimeout(ndiStopTimer);
+  ndiStopTimer = null;
+  try {
+    ndi.sender?.destroy();
+  } catch {
+    /* already gone */
+  }
+  ndi.sender = null;
+  ndi.on = false;
+  ndi.latest = null;
+  ndi.frames = 0;
+  ndi.bytes = 0;
+  ndi.startedAt = 0;
+  ndi.lastFrameAt = 0;
+  return { ok: true };
+}
+
+function ndiStatus() {
+  const seconds = ndi.startedAt ? (Date.now() - ndi.startedAt) / 1000 : 0;
+  return {
+    available: ndi.available,
+    on: ndi.on,
+    name: ndi.sender ? ndi.sender.sourceName() : ndi.name,
+    frames: ndi.frames,
+    fps: ndi.fps,
+    width: ndi.width,
+    height: ndi.height,
+    rate: seconds > 0 ? ndi.bytes / seconds / (1024 * 1024) : 0,
+    error: ndi.error,
+  };
+}
+
+const ndiSockets = new Set();
+let ndiStopTimer = null;
+
+function closeNdiSockets() {
+  for (const socket of ndiSockets) {
+    try {
+      socket.close();
+    } catch {
+      /* already gone */
+    }
+  }
+  ndiSockets.clear();
+}
+
+// One socket per dashboard. Text messages set the frame rate. Binary messages are
+// one JPEG picture, which is about 60 KB instead of 3.7 MB of raw pixels. Only the
+// newest picture is kept, so a slow sender cannot build up a queue.
+function handleNdiSocket(socket) {
+  ndiSockets.add(socket);
+  clearTimeout(ndiStopTimer);
+  ndiStopTimer = null;
+
+  socket.on('close', () => {
+    ndiSockets.delete(socket);
+    if (ndiSockets.size > 0) return;
+    // A reload closes and reopens the socket, so wait a moment before stopping.
+    // A real close of the page stops the source.
+    ndiStopTimer = setTimeout(() => {
+      if (ndiSockets.size === 0) stopNdi();
+    }, 3000);
+  });
+
+  socket.on('message', async (data, isBinary) => {
+    if (!isBinary) {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'format') {
+          const fps = Math.min(60, Math.max(1, Number(msg.fps) || 25));
+          if (fps !== ndi.fps) {
+            ndi.fps = fps;
+            if (ndi.on) ndiLoop();
+          }
+        }
+      } catch {
+        /* ignore bad control messages */
+      }
+      return;
+    }
+    if (!ndi.on || ndi.decoding) return;
+    ndi.decoding = true;
+    try {
+      const { data: pixels, info } = await sharp(data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      ndi.latest = { width: info.width, height: info.height, data: pixels };
+      ndi.width = info.width;
+      ndi.height = info.height;
+      ndi.bytes += data.length;
+      ndi.lastFrameAt = Date.now();
+    } catch (err) {
+      ndi.error = String(err?.message || err);
+    } finally {
+      ndi.decoding = false;
+    }
+  });
+}
+
+function pickIp() {
+  if (process.env.HOST_IP) return process.env.HOST_IP;
+  const found = [];
+  for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
+    for (const a of addrs || []) {
+      if (a.family === 'IPv4' && !a.internal) found.push({ name, address: a.address });
+    }
+  }
+  const wifi = found.find((c) => c.name === 'en0');
+  return (wifi || found[0])?.address || '127.0.0.1';
+}
+
+function platformOf(ua = '') {
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'iPhone';
+  if (/Android/i.test(ua)) return 'Android';
+  if (/Macintosh/i.test(ua)) return 'Mac';
+  if (/Windows/i.test(ua)) return 'Windows';
+  return 'Other';
+}
+
+// ---------- small helpers ----------
+
+function json(res, code, body) {
+  const text = JSON.stringify(body);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(text);
+}
+
+function readBody(req, limit = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const parts = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      parts.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(parts.length ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sseOpen(res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 1000\n\n');
+}
+
+function sseSend(res, event, data) {
+  try {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  } catch {
+    /* the stream is gone; close handlers will clean up */
+  }
+}
+
+function toConsoles(event, data) {
+  for (const res of CONSOLES) sseSend(res, event, data);
+}
+
+// With hundreds of phones, each phone reports its state every few seconds. Send
+// the phone list to the dashboard at most three times a second, so the dashboard
+// does not redraw the whole list for every phone.
+let stateTimer = null;
+function queueState() {
+  if (stateTimer) return;
+  stateTimer = setTimeout(() => {
+    stateTimer = null;
+    toConsoles('state', deviceList());
+  }, 300);
+}
+
+// Tells every connected phone the same timeline. The beats are offsets in ms
+// from startAt, so all phones work from one clock: this server's clock.
+// The number a phone uses for the patterns: its group if the host set one,
+// otherwise its join order.
+function patternIndex(entry) {
+  return Number.isInteger(entry.group) ? entry.group : entry.index || 0;
+}
+
+function startShowOnPhones(beats, onMs, leadMs, extras = {}) {
+  const startAt = Date.now() + leadMs;
+  const clean = beats.map(Number).filter((n) => Number.isFinite(n) && n >= 0).sort((a, b) => a - b).slice(0, 5000);
+  const flashes = [1, 2, 3, 4].includes(Number(extras.flashes)) ? Number(extras.flashes) : 1;
+  let beatMs = Number(extras.beatMs) > 0 ? Number(extras.beatMs) : 0;
+  if (!beatMs) {
+    if (clean.length > 1) {
+      const gaps = [];
+      for (let i = 1; i < clean.length; i += 1) gaps.push(clean[i] - clean[i - 1]);
+      gaps.sort((a, b) => a - b);
+      beatMs = gaps[Math.floor(gaps.length / 2)] || 500;
+    } else {
+      beatMs = 500;
+    }
+  }
+  beatMs = Math.min(4000, Math.max(120, Math.round(beatMs)));
+  const lastBeat = clean[clean.length - 1] || 0;
+  const endOffset = lastBeat + ((flashes - 1) * beatMs) / flashes + onMs;
+  let sent = 0;
+  for (const entry of CLIENTS.values()) {
+    if (!entry.res) continue;
+    sseSend(entry.res, 'command', {
+      action: 'schedule',
+      startAt,
+      beats: clean,
+      onMs,
+      flashes,
+      beatMs,
+      pattern: settings.pattern,
+      index: patternIndex(entry),
+    });
+    sent += 1;
+  }
+  return { startAt, sent, beats: clean.length, lastBeat, onMs, flashes, beatMs, endOffset };
+}
+
+function deviceList() {
+  return [...CLIENTS.values()].map((c) => ({
+    id: c.id,
+    platform: c.platform,
+    ua: c.ua,
+    caps: c.caps || null,
+    online: Boolean(c.res),
+    seen: c.seen,
+    index: c.index || 0,
+    name: c.name || '',
+    group: Number.isInteger(c.group) ? c.group : null,
+  }));
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+async function serveFile(res, filePath) {
+  try {
+    const buf = await readFile(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    res.end(buf);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  }
+}
+
+// ---------- request handling ----------
+
+async function handle(req, res, scheme) {
+  const url = new URL(req.url, `${scheme}://${req.headers.host || 'localhost'}`);
+  const route = url.pathname;
+
+  // --- pages ---
+  if (route === '/' || route === '/console') {
+    // The dashboard is for the laptop. A phone that opens it gets only the app
+    // name. Over https this address is the show page, so it is not gated.
+    if (scheme === 'http' && /iPhone|iPad|iPod|Android|Mobile/i.test(req.headers['user-agent'] || '')) {
+      return serveFile(res, path.join(PUBLIC_DIR, 'mobile.html'));
+    }
+    return serveFile(res, path.join(PUBLIC_DIR, scheme === 'https' ? 'join.html' : 'console.html'));
+  }
+  // One code for the phones. Over plain http it opens the setup page, which
+  // installs the certificate and then hands over to the show over https.
+  if (route === '/join') {
+    return serveFile(res, path.join(PUBLIC_DIR, scheme === 'https' ? 'join.html' : 'setup.html'));
+  }
+  if (route === '/out') return serveFile(res, path.join(PUBLIC_DIR, 'out.html'));
+  if (route === '/install') return serveFile(res, path.join(PUBLIC_DIR, 'setup.html'));
+
+  if (route === '/ca.crt') {
+    const file = path.join(CERT_DIR, 'ca.crt');
+    if (!existsSync(file)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('No certificate yet. Run make-cert.sh first.');
+    }
+    const buf = await readFile(file);
+    res.writeHead(200, {
+      'Content-Type': 'application/x-x509-ca-cert',
+      'Content-Disposition': 'attachment; filename="LifepointBeamCA.crt"',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(buf);
+  }
+
+  // --- api ---
+  if (route === '/api/info') {
+    return json(res, 200, {
+      lanIp: LAN_IP,
+      httpPort: HTTP_PORT,
+      httpsPort: HTTPS_PORT,
+      consoleUrl: `http://${LAN_IP}:${HTTP_PORT}/console`,
+      joinUrl: `https://${LAN_IP}:${HTTPS_PORT}/join`,
+      setupUrl: `http://${LAN_IP}:${HTTP_PORT}/join`,
+      settings: { ...settings },
+      qualities: QUALITIES,
+      locked: Boolean(hostAuth.hash),
+      host: isHost(req),
+      now: Date.now(),
+    });
+  }
+
+  if (route === '/qr') {
+    const data = url.searchParams.get('data') || '';
+    const size = Math.min(1200, Math.max(120, Number(url.searchParams.get('size')) || 280));
+    if (url.searchParams.get('format') === 'png') {
+      const png = await QRCode.toBuffer(data, { type: 'png', margin: 1, width: size, errorCorrectionLevel: 'M' });
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+      return res.end(png);
+    }
+    const svg = await QRCode.toString(data, { type: 'svg', margin: 0, width: size, errorCorrectionLevel: 'M' });
+    res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-store' });
+    return res.end(svg);
+  }
+
+  // The phone uses this to learn the offset between its clock and the server clock.
+  if (route === '/api/time') {
+    return json(res, 200, { t: Date.now() });
+  }
+
+  if (route === '/api/unlock' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (!hostAuth.hash) return json(res, 200, { ok: true, locked: false });
+    if (!(await tryUnlock(String(body.pin ?? '').trim()))) {
+      return json(res, 401, { ok: false, error: 'Wrong PIN' });
+    }
+    grantHost(res);
+    return json(res, 200, { ok: true, locked: true });
+  }
+
+  // Phones need these routes to join and to send video. Everything else that
+  // changes the show belongs to the host and needs the cookie when a PIN is set.
+  const phoneApi =
+    route === '/api/report' ||
+    route === '/api/signal' ||
+    (route === '/api/events' && url.searchParams.get('console') !== '1');
+  if (route.startsWith('/api/') && !phoneApi && !isHost(req)) {
+    return json(res, 401, { ok: false, error: 'locked' });
+  }
+
+  if (route === '/api/events') {
+    const ua = req.headers['user-agent'] || '';
+    if (url.searchParams.get('console') === '1') {
+      CONSOLES.add(res);
+      sseOpen(res);
+      sseSend(res, 'state', deviceList());
+      req.on('close', () => CONSOLES.delete(res));
+      return;
+    }
+    const id = (url.searchParams.get('id') || '').slice(0, 64);
+    if (!id) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('missing id');
+    }
+    const entry = CLIENTS.get(id) || { id, ua, platform: platformOf(ua), caps: null, res: null, seen: Date.now(), index: 0, name: '', group: null };
+    entry.ua = ua;
+    entry.platform = platformOf(ua);
+    entry.res = res;
+    entry.seen = Date.now();
+    if (!entry.index) entry.index = nextIndex++;
+    CLIENTS.set(id, entry);
+    sseOpen(res);
+    sseSend(res, 'hello', { id, index: entry.index });
+    sseSend(res, 'command', { action: 'lightMode', mode: settings.lightMode });
+    sseSend(res, 'command', { action: 'video', on: settings.video === 'on' });
+    sseSend(res, 'command', { action: 'pattern', pattern: settings.pattern, index: patternIndex(entry) });
+    sseSend(res, 'command', { action: 'color', color: settings.color });
+    sseSend(res, 'command', { action: 'quality', quality: settings.quality });
+    queueState();
+    req.on('close', () => {
+      const current = CLIENTS.get(id);
+      if (current && current.res === res) {
+        current.res = null;
+        queueState();
+      }
+    });
+    return;
+  }
+
+  if (route === '/api/report' && req.method === 'POST') {
+    const body = await readBody(req);
+    const id = String(body.id || '').slice(0, 64);
+    if (!id) return json(res, 400, { error: 'missing id' });
+    const ua = req.headers['user-agent'] || '';
+    const entry = CLIENTS.get(id) || { id, ua, platform: platformOf(ua), caps: null, res: null, seen: Date.now(), index: 0, name: '', group: null };
+    entry.ua = ua;
+    entry.platform = platformOf(ua);
+    if (!entry.index) entry.index = nextIndex++;
+    entry.caps = body.caps || null;
+    entry.seen = Date.now();
+    CLIENTS.set(id, entry);
+    queueState();
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === '/api/signal' && req.method === 'POST') {
+    const body = await readBody(req);
+    const id = String(body.id || '').slice(0, 64);
+    if (!id) return json(res, 400, { error: 'missing id' });
+    // offerId lets the phone drop an answer for an offer it already replaced.
+    const offerId = String(body.offerId || '').slice(0, 32);
+    if (body.kind === 'offer') {
+      toConsoles('offer', { id, sdp: body.sdp, offerId });
+    } else if (body.kind === 'answer') {
+      const entry = CLIENTS.get(id);
+      if (entry?.res) sseSend(entry.res, 'answer', { sdp: body.sdp, offerId });
+    }
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === '/api/start' && req.method === 'POST') {
+    const body = await readBody(req);
+    const beats = Array.isArray(body.beats) ? body.beats : [];
+    if (!beats.length) return json(res, 400, { error: 'no beats' });
+    const onMs = Math.min(2500, Math.max(30, Number(body.onMs) || 120));
+    const flashes = [1, 2, 3, 4].includes(Number(body.flashes)) ? Number(body.flashes) : 1;
+    const beatMs = Number(body.beatMs) > 0 ? Math.min(4000, Math.max(120, Number(body.beatMs))) : 0;
+    const leadMs = Math.min(15000, Math.max(500, Number(body.leadMs) || 3000));
+    return json(res, 200, { ok: true, ...startShowOnPhones(beats, onMs, leadMs, { flashes, beatMs }) });
+  }
+
+  // MIDI clock follow: the dashboard sends short windows of beats, all aligned
+  // to one startAt. A phone swaps its future beats for the new window, so a
+  // tempo change takes effect without cutting the beat that is on now.
+  if (route === '/api/clock' && req.method === 'POST') {
+    const body = await readBody(req);
+    const startAt = Math.round(Number(body.startAt) || 0);
+    const now = Date.now();
+    if (!Number.isFinite(startAt) || startAt < now - 1000 || startAt > now + 60000) {
+      return json(res, 400, { ok: false, error: 'bad start time' });
+    }
+    const beats = (Array.isArray(body.beats) ? body.beats : [])
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n >= 0 && n <= 60000)
+      .sort((a, b) => a - b)
+      .slice(0, 500);
+    if (!beats.length) return json(res, 400, { ok: false, error: 'no beats' });
+    const onMs = Math.min(2500, Math.max(30, Number(body.onMs) || 120));
+    const flashes = [1, 2, 3, 4].includes(Number(body.flashes)) ? Number(body.flashes) : 1;
+    const beatMs = Math.min(4000, Math.max(120, Number(body.beatMs) || 500));
+    const beatOffset = Math.max(0, Math.trunc(Number(body.beatOffset) || 0));
+    let sent = 0;
+    for (const entry of CLIENTS.values()) {
+      if (!entry.res) continue;
+      sseSend(entry.res, 'command', {
+        action: 'clock',
+        startAt,
+        beats,
+        onMs,
+        flashes,
+        beatMs,
+        beatOffset,
+        pattern: settings.pattern,
+        index: patternIndex(entry),
+      });
+      sent += 1;
+    }
+    return json(res, 200, { ok: true, sent, startAt, count: beats.length, beatOffset });
+  }
+
+  // A single flash now, with a small lead. Used for MIDI notes; it does not
+  // replace the beat show that may be running.
+  if (route === '/api/flash' && req.method === 'POST') {
+    const body = await readBody(req);
+    const onMs = Math.min(2500, Math.max(30, Number(body.onMs) || 120));
+    const leadMs = Math.min(1000, Math.max(20, Number(body.leadMs) || 60));
+    const at = Date.now() + leadMs;
+    let sent = 0;
+    for (const entry of CLIENTS.values()) {
+      if (!entry.res) continue;
+      sseSend(entry.res, 'command', { action: 'flashNow', at, onMs });
+      sent += 1;
+    }
+    return json(res, 200, { ok: true, at, onMs, sent });
+  }
+
+  if (route === '/api/calibrate' && req.method === 'POST') {
+    const body = await readBody(req);
+    const interval = Math.min(5000, Math.max(250, Number(body.interval) || 1000));
+    const count = Math.min(120, Math.max(2, Number(body.count) || 20));
+    const beats = Array.from({ length: count }, (_, i) => i * interval);
+    const leadMs = Math.min(15000, Math.max(500, Number(body.leadMs) || 3000));
+    return json(res, 200, { ok: true, ...startShowOnPhones(beats, 200, leadMs, { flashes: 1, beatMs: interval }) });
+  }
+
+  if (route === '/api/ndi') {
+    return json(res, 200, ndiStatus());
+  }
+
+  if (route === '/api/ndi/start' && req.method === 'POST') {
+    return json(res, 200, await startNdi());
+  }
+
+  if (route === '/api/ndi/stop' && req.method === 'POST') {
+    return json(res, 200, stopNdi());
+  }
+
+  if (route === '/api/video' && req.method === 'POST') {
+    const body = await readBody(req);
+    settings.video = body.video === 'on' ? 'on' : 'off';
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'video', on: settings.video === 'on' });
+    }
+    return json(res, 200, { ok: true, video: settings.video });
+  }
+
+  if (route === '/api/quality' && req.method === 'POST') {
+    const body = await readBody(req);
+    settings.quality = QUALITIES[body.quality] ? body.quality : 'low';
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'quality', quality: settings.quality });
+    }
+    return json(res, 200, { ok: true, quality: settings.quality });
+  }
+
+  if (route === '/api/pattern' && req.method === 'POST') {
+    const body = await readBody(req);
+    settings.pattern = PATTERNS.includes(body.pattern) ? body.pattern : 'all';
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'pattern', pattern: settings.pattern, index: patternIndex(entry) });
+    }
+    return json(res, 200, { ok: true, pattern: settings.pattern });
+  }
+
+  if (route === '/api/device' && req.method === 'POST') {
+    const body = await readBody(req);
+    const id = String(body.id || '').slice(0, 64);
+    const entry = CLIENTS.get(id);
+    if (!entry) return json(res, 404, { ok: false, error: 'Phone not found' });
+
+    let group = Number.isInteger(entry.group) ? entry.group : null;
+    if ('group' in body) {
+      const raw = String(body.group ?? '').trim();
+      if (raw === '') group = null;
+      else if (/^\d{1,3}$/.test(raw)) group = Number(raw);
+      else return json(res, 400, { ok: false, error: 'Group must be a number from 0 to 999' });
+    }
+    let name = entry.name || '';
+    if ('name' in body) name = String(body.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 24);
+
+    entry.name = name;
+    entry.group = group;
+    // A new group changes the phone's pattern number at once, even mid-show.
+    if (entry.res) sseSend(entry.res, 'command', { action: 'pattern', pattern: settings.pattern, index: patternIndex(entry) });
+    queueState();
+    return json(res, 200, { ok: true, name, group });
+  }
+
+  // One click removes every phone that is not connected now, so the list stays
+  // clear after people leave. Active phones are not touched.
+  if (route === '/api/prune' && req.method === 'POST') {
+    let removed = 0;
+    for (const [id, entry] of CLIENTS) {
+      if (!entry.res) {
+        CLIENTS.delete(id);
+        removed += 1;
+      }
+    }
+    if (removed) queueState();
+    return json(res, 200, { ok: true, removed });
+  }
+
+  if (route === '/api/lock' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pin = String(body.pin ?? '').trim();
+    if (!pin) {
+      if (hostAuth.hash) await setHostPin('');
+      return json(res, 200, { ok: true, locked: false });
+    }
+    if (!/^\d{4,8}$/.test(pin)) return json(res, 400, { ok: false, error: 'Use 4 to 8 digits for the PIN' });
+    if (!hostAuth.hash && !isLocalRequest(req)) {
+      return json(res, 403, { ok: false, error: 'Set the first PIN on the laptop itself' });
+    }
+    await setHostPin(pin);
+    grantHost(res);
+    return json(res, 200, { ok: true, locked: true });
+  }
+
+  if (route === '/api/color' && req.method === 'POST') {
+    const body = await readBody(req);
+    settings.color = COLORS.includes(body.color) ? body.color : 'white';
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'color', color: settings.color });
+    }
+    return json(res, 200, { ok: true, color: settings.color });
+  }
+
+  if (route === '/api/lightmode' && req.method === 'POST') {
+    const body = await readBody(req);
+    settings.lightMode = body.mode === 'screen' ? 'screen' : 'auto';
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'lightMode', mode: settings.lightMode });
+    }
+    return json(res, 200, { ok: true, mode: settings.lightMode });
+  }
+
+  if (route === '/api/stop' && req.method === 'POST') {
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'stopBeats' });
+    }
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === '/api/command' && req.method === 'POST') {
+    const body = await readBody(req);
+    const action = String(body.action || '');
+    if (body.id) {
+      const entry = CLIENTS.get(body.id);
+      if (entry?.res) sseSend(entry.res, 'command', { action });
+    } else {
+      for (const entry of CLIENTS.values()) {
+        if (entry.res) sseSend(entry.res, 'command', { action });
+      }
+    }
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === '/api/results' && req.method === 'POST') {
+    const body = await readBody(req);
+    const file = path.join(HERE, 'results.json');
+    await writeFile(file, JSON.stringify({ savedAt: new Date().toISOString(), devices: body.devices || [] }, null, 2));
+    return json(res, 200, { ok: true, file });
+  }
+
+  if (route === '/api/reset' && req.method === 'POST') {
+    for (const entry of CLIENTS.values()) {
+      if (entry.res) sseSend(entry.res, 'command', { action: 'reset' });
+    }
+    CLIENTS.clear();
+    toConsoles('state', []);
+    return json(res, 200, { ok: true });
+  }
+
+  // --- static ---
+  const rel = route.replace(/^\/+/, '');
+  const filePath = path.join(PUBLIC_DIR, rel);
+  if (!filePath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Forbidden');
+  }
+  return serveFile(res, filePath);
+}
+
+// Keep the phone event streams alive through phone and network idle timers.
+setInterval(() => {
+  for (const entry of CLIENTS.values()) if (entry.res) sseSend(entry.res, 'ping', { t: Date.now() });
+  for (const res of CONSOLES) sseSend(res, 'ping', { t: Date.now() });
+}, 15000).unref();
+
+// Forget phones that went away more than two hours ago, so the list stays small
+// after a long night with many people joining and leaving.
+setInterval(() => {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  let changed = false;
+  for (const [id, entry] of CLIENTS) {
+    if (!entry.res && entry.seen < cutoff) {
+      CLIENTS.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) queueState();
+}, 5 * 60 * 1000).unref();
+
+// ---------- phone certificate ----------
+// The laptop address can change, for example when it joins another Wi-Fi.
+// Phones must see a certificate for the current address or they cannot open
+// the show page. Keep the local authority the same when it exists, so phones
+// that already installed it keep working. Only the server certificate and key
+// are replaced.
+
+function scriptFile(name) {
+  const p = path.join(HERE, name);
+  return p.includes(`app.asar${path.sep}`) ? p.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`) : p;
+}
+
+function certCoversAddress(certFile, ip) {
+  try {
+    const cert = new X509Certificate(readFileSync(certFile));
+    if (new Date(cert.validTo).getTime() <= Date.now() + 24 * 60 * 60 * 1000) return false;
+    return Boolean(cert.checkIP(ip)) && Boolean(cert.checkIP('127.0.0.1')) && Boolean(cert.checkHost('localhost'));
+  } catch {
+    return false;
+  }
+}
+
+function ensureLeafCert() {
+  const certFile = path.join(CERT_DIR, 'server.crt');
+  const keyFile = path.join(CERT_DIR, 'server.key');
+  if (!existsSync(certFile) || !existsSync(keyFile)) return;
+  if (certCoversAddress(certFile, LAN_IP)) return;
+
+  const caCert = path.join(CERT_DIR, 'rootCA.pem');
+  const caKey = path.join(CERT_DIR, 'rootCA.key');
+  if (!existsSync(caCert) || !existsSync(caKey)) {
+    // No authority key to sign with: make a full new local authority.
+    const script = scriptFile('make-cert.sh');
+    if (existsSync(script)) {
+      const out = spawnSync('bash', [script, LAN_IP], {
+        env: { ...process.env, CERT_DIR },
+        encoding: 'utf8',
+      });
+      if (out.status === 0) {
+        console.log(`\n  Made new phone certificates for ${LAN_IP} with a new local authority.`);
+        console.log('  Install the new ca.crt on every phone again.\n');
+        return;
+      }
+      console.error(`\n  Could not make phone certificates for ${LAN_IP}: ${out.stderr || 'make-cert.sh failed'}\n`);
+      return;
+    }
+    console.error(`\n  The phone certificate does not cover ${LAN_IP}. Run make-cert.sh, then install the new ca.crt on the phones.\n`);
+    return;
+  }
+
+  const tmp = (name) => path.join(CERT_DIR, `.renew-${process.pid}-${name}`);
+  const cnf = tmp('leaf.cnf');
+  const ext = tmp('leaf-ext.cnf');
+  const csr = tmp('server.csr');
+  const newKey = tmp('server.key');
+  const newCert = tmp('server.crt');
+  try {
+    writeFileSync(cnf, `[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = ${LAN_IP}\nO = Lifepoint Beam Local Test\n`);
+    writeFileSync(
+      ext,
+      '[v3_leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n' +
+        `subjectAltName = IP:${LAN_IP},IP:127.0.0.1,DNS:localhost\n`,
+    );
+    const req = spawnSync(
+      'openssl',
+      ['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-keyout', newKey, '-out', csr, '-config', cnf],
+      { encoding: 'utf8' },
+    );
+    if (req.status !== 0) throw new Error(req.stderr || 'openssl req failed');
+    const sign = spawnSync(
+      'openssl',
+      ['x509', '-req', '-in', csr, '-CA', caCert, '-CAkey', caKey, '-CAserial', path.join(CERT_DIR, 'rootCA.srl'),
+        '-CAcreateserial', '-out', newCert, '-days', '397', '-sha256', '-extfile', ext, '-extensions', 'v3_leaf'],
+      { encoding: 'utf8' },
+    );
+    if (sign.status !== 0) throw new Error(sign.stderr || 'openssl x509 failed');
+    renameSync(newCert, certFile);
+    renameSync(newKey, keyFile);
+    try {
+      writeFileSync(path.join(CERT_DIR, 'leaf.cnf'), readFileSync(cnf));
+      writeFileSync(path.join(CERT_DIR, 'leaf-ext.cnf'), readFileSync(ext));
+      if (!existsSync(path.join(CERT_DIR, 'ca.crt'))) copyFileSync(caCert, path.join(CERT_DIR, 'ca.crt'));
+    } catch {
+      /* the certificate works even if a helper file cannot be copied */
+    }
+    console.log(`\n  Made a new phone certificate for ${LAN_IP}. The local authority is unchanged.`);
+    console.log('  Phones that already installed the certificate do not need to install it again.\n');
+  } catch (err) {
+    console.error(`\n  Could not make a new phone certificate for ${LAN_IP}: ${err.message}\n`);
+  } finally {
+    for (const f of [cnf, ext, csr, newKey, newCert]) {
+      try { unlinkSync(f); } catch { /* already gone */ }
+    }
+  }
+}
+
+// ---------- start ----------
+
+const certFile = path.join(CERT_DIR, 'server.crt');
+const keyFile = path.join(CERT_DIR, 'server.key');
+
+if (!existsSync(certFile) || !existsSync(keyFile)) {
+  console.error('\nNo certificate found. Run this first:\n\n  bash make-cert.sh\n');
+  process.exit(1);
+}
+
+ensureLeafCert();
+const tls = { cert: await readFile(certFile), key: await readFile(keyFile) };
+
+const httpServer = createHttpServer((req, res) => {
+  handle(req, res, 'http').catch((err) => {
+    json(res, 500, { error: String(err?.message || err) });
+  });
+});
+
+const httpsServer = createHttpsServer(tls, (req, res) => {
+  handle(req, res, 'https').catch((err) => {
+    json(res, 500, { error: String(err?.message || err) });
+  });
+});
+
+httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
+  console.log(`\n  Lifepoint Beam - Phase 0 test\n`);
+  console.log(`  Console (laptop):   http://${LAN_IP}:${HTTP_PORT}/console`);
+  console.log(`  Certificate page:   http://${LAN_IP}:${HTTP_PORT}/install`);
+  console.log(`  Phone page:         https://${LAN_IP}:${HTTPS_PORT}/join\n`);
+});
+
+httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+  console.log(`  Phone page is live on https port ${HTTPS_PORT}.\n`);
+});
+
+// The NDI socket changes the feed, so it needs the same host cookie as the HTTP
+// controls whenever a PIN is set.
+const ndiWss = new WebSocketServer({ noServer: true });
+ndiWss.on('connection', handleNdiSocket);
+for (const server of [httpServer, httpsServer]) {
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url, 'http://localhost').pathname;
+    } catch {
+      /* bad address */
+    }
+    if (pathname !== '/ndi') {
+      socket.destroy();
+      return;
+    }
+    if (!isHost(req)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    ndiWss.handleUpgrade(req, socket, head, (ws) => ndiWss.emit('connection', ws, req));
+  });
+}
+
+// Look for the NDI library now, so the dashboard can say if it is missing.
+loadNdi().then((grandi) => {
+  console.log(grandi ? '  NDI is ready.\n' : `  NDI is not available: ${ndi.error}\n`);
+});

@@ -1,0 +1,59 @@
+{
+  "name": "lifepoint-beam",
+  "version": "0.3.3",
+  "private": true,
+  "description": "Phone light show and camera feeds for the laptop",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "cert": "bash make-cert.sh",
+    "start": "node server.mjs",
+    "app": "electron .",
+    "test": "electron test/beam.test.cjs",
+    "dist": "electron-builder"
+  },
+  "dependencies": {
+    "grandi": "^2.0.2",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.35.6",
+    "ws": "^8.23.2"
+  },
+  "build": {
+    "appId": "com.lifepoint.beam",
+    "productName": "Lifepoint Beam",
+    "icon": "build/icon.png",
+    "afterPack": "scripts/after-pack.cjs",
+    "files": [
+      "electron/**",
+      "public/**",
+      "server.mjs",
+      "make-cert.sh",
+      "package.json"
+    ],
+    "npmRebuild": false,
+    "asarUnpack": [
+      "make-cert.sh",
+      "**/node_modules/grandi/**",
+      "**/node_modules/sharp/**",
+      "**/node_modules/@img/**"
+    ],
+    "mac": {
+      "category": "public.app-category.video",
+      "target": [
+        "dmg"
+      ],
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "Lifepoint Beam uses the local network to find and connect to phones on the same Wi-Fi."
+      }
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

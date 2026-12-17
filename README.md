@@ -29,7 +29,34 @@ Make a file you can copy to other computers:
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist
 ```
 
-The `.dmg` appears in `dist/` (for example `dist/Lifepoint Beam-0.3.4-arm64.dmg`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
+The `.dmg` and `.zip` appear in `dist/` (for example `dist/LifepointBeam-0.3.5-mac.dmg` and `dist/LifepointBeam-0.3.5-mac.zip`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
+
+The `.zip` is for updates. Keep it with the `.dmg` when you publish a release.
+
+## Releases and updates
+
+Lifepoint Beam uses the same release pattern as Lifepoint Screen Display. A Git tag starts a GitHub Actions build. The build publishes the installers and the update files to a GitHub Release. The installed app reads that release to find a newer version.
+
+To make a release, follow the checklist in `RELEASING.md`. In short: set the same version in `package.json` and `package-lock.json`, run `npm test`, commit on `main`, make a tag such as `v0.3.6`, then push `main` and the tag:
+
+```bash
+git tag v0.3.6
+git push origin main v0.3.6
+```
+
+A pushed `v*` tag starts the **Build installers** workflow (`.github/workflows/build.yml`). It builds on macOS. It makes `LifepointBeam-<version>-mac.dmg`, `LifepointBeam-<version>-mac.zip`, and `latest-mac.yml`. Then it publishes them in a GitHub Release. The workflow has no Windows build because the Windows app cannot make its local certificate on a new computer yet.
+
+You can also run **Build installers** by hand from the Actions tab. A hand run builds the files and uploads them for download. It does not make a release.
+
+The release repository is [iamanthonyterry/lifepoint-beam](https://github.com/iamanthonyterry/lifepoint-beam) (the `build.publish` block in `package.json`). It must stay public so the installed app can read releases. To use another repository, change `build.publish` in `package.json`.
+
+Version 0.3.5 is the first version with the updater. Install 0.3.5 once by hand. Older versions cannot find or install updates.
+
+The installed app checks for updates 5 seconds after it starts, then every 4 hours. Open **Settings** and look at **Updates** to see the version and press **Check for updates**. The app downloads a newer version in the background. When the download is done, the button changes to **Restart to update**. Press it to close the app and install the new version.
+
+A copy started with `npm run app` cannot update itself. The Updates section says that updates work only in the installed app. In a web browser, the Updates section says to open the app.
+
+The Mac build is not signed with an Apple Developer certificate. macOS may block the first open as described above. Automatic install on macOS needs a stable code-signing certificate. A build signed with an Apple Developer certificate can install updates by itself. Without one, download the new DMG and install it by hand.
 
 The build gives the app its own executable ID and a local network reason text. So macOS asks for permission for Lifepoint Beam alone, and shows the reason.
 
@@ -65,7 +92,7 @@ On a phone, the dashboard address shows only a dark screen with the app name. Th
 
 - **Host lock.** Press **Lock** in the top bar to set a PIN of 4 to 8 digits. Set the first PIN on the laptop itself. After that, another browser on the Wi-Fi must enter the PIN to open the dashboard, change the show or use the NDI feed. Phones still join and send video without the PIN. A wrong PIN makes the next try wait longer. The PIN is saved as a hash in the certificate folder, so it stays after a restart. Press **Locked** to remove the lock. If you forget the PIN, stop the server or app, delete `host-pin.json` from its `certs` folder, then start it again.
 
-- **Settings.** Press **Settings** in the top bar to set your own domain and public certificate, the corner join QR options, the video quality, and the beat list. See **Public-domain HTTPS** below for the domain steps. Only the laptop can change the domain settings.
+- **Settings.** Press **Settings** in the top bar to set your own domain and public certificate, the corner join QR options, the video quality, the beat list, and app updates. See **Public-domain HTTPS** below for the domain steps and **Releases and updates** for updates. Only the laptop can change the domain settings.
 
 - **Tempo.** Set the BPM with the buttons or the field. 120 BPM is one beat every 500 ms. The beat list follows the BPM and the length.
 - **Start beats** sends one start time and the whole beat list to every phone.
@@ -210,6 +237,7 @@ This starts its own server on ports 19080 and 19443 with a temporary certificate
 - Public-domain HTTPS mode uses the configured domain and certificate, sends join links and the QR code straight to the public HTTPS address, skips the certificate setup page and CA download, and changes the **Add phones** steps.
 - Public-domain mode leaves the public certificate and local authority untouched when the laptop address changes. A missing, expired, wrong-name, mismatched, self-signed, or incomplete-chain public certificate stops the server without changing the files. `make-cert.sh` refuses to replace a public certificate, and an empty or unreadable `public-domain.txt` stops the server instead of falling back to local renewal.
 - The in-app **Settings** dialog saves a domain, certificate chain and private key, rejects bad domains, wrong keys, incomplete chains and other origins, starts in public mode after a restart, switches back to the local certificate, and stays read-only when `BEAM_PUBLIC_DOMAIN` is set. The app restart bridge and the server restart steps are also checked.
+- The **Updates** section shows the app version and update states, keeps the ready state after a reload, calls the app bridge to check and restart, keeps the update button hidden in a web browser, and the updater wiring checks on start and every 4 hours, reports status, and blocks calls from other origins. The release config uses GitHub Releases with a Mac build.
 - The health strip shows offline, hidden, unsynced, clock error and screen-light phones. **Remove offline phones** clears them.
 - The setup page opens the show when the phone trusts the certificate, and explains the two failure reasons: the certificate is not trusted yet, or the laptop cannot be reached.
 - The dashboard offers off, corner and full screen join QR. The corner place, size, caption and web address options, the video quality controls, and the beat list are in **Settings** and are not in the main sidebar. The QR options are saved for the next dashboard load, and the dialog shows feedback for changes made inside it. **Open output window** opens a real output window that shows the selected corner QR and keeps the feed visible, follows the corner options and a switch to full screen, hides the QR when set to Off, and keeps a long caption inside the card.
@@ -229,6 +257,7 @@ make-cert.sh        makes the local certificate
 server.mjs          the two servers (http 8080, https 8443)
 electron/main.cjs   the desktop app window
 electron/preload.cjs  the bridge from the dashboard to the app
+electron/updater.cjs  the app update checks and status messages
 electron/server-lifecycle.cjs  the server restart steps
 electron/local-network.cjs  the macOS Local Network check
 electron/public-domain.cjs  public-domain HTTPS setting and certificate checks
@@ -236,7 +265,9 @@ public/console.*    the host dashboard
 public/qr-options.js  shared join QR choices
 public/join.*       the phone page
 public/setup.*      the one-scan setup page
-public/out.*        the output window
+public/out.*          the output window
+RELEASING.md        the release checklist
+.github/workflows/build.yml  builds installers and GitHub Releases
 test/               the saved fake-camera checks: npm test
 certs/              made by make-cert.sh, not in git
 ```

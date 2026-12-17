@@ -4,6 +4,7 @@
 // no separate Node install.
 
 const { app, BrowserWindow, shell, dialog, Menu, session, ipcMain } = require('electron');
+const { autoUpdater } = require('electron-updater');
 const { spawn, spawnSync } = require('node:child_process');
 const dgram = require('node:dgram');
 const http = require('node:http');
@@ -12,6 +13,7 @@ const fs = require('node:fs');
 const { checkLocalNetwork, SETTINGS_URL } = require('./local-network.cjs');
 const { certFile, keyFile, publicDomainFile, readPublicDomain } = require('./public-domain.cjs');
 const { restartServer: restartServerProcess } = require('./server-lifecycle.cjs');
+const { setupUpdater } = require('./updater.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const HTTP_PORT = Number(process.env.PORT_HTTP || 8080);
@@ -199,6 +201,12 @@ async function restartServer() {
   });
 }
 
+// The installed app checks GitHub Releases for a new version and tells the
+// dashboard. The dashboard shows the state in Settings.
+function sendUpdateStatus(status) {
+  if (win && !win.isDestroyed()) win.webContents.send('updater:status', status);
+}
+
 // macOS 15 and later ask for Local Network access the first time an app uses
 // the local network. Make that question come when the app opens, before the
 // first phone joins, so video works at once. A UDP connect to the laptop's own
@@ -307,6 +315,13 @@ app.whenReady().then(async () => {
     const url = event.senderFrame?.url || event.sender?.getURL?.() || '';
     if (!isLocalOrigin(url)) return { ok: false, error: 'Not allowed' };
     return restartServer();
+  });
+  setupUpdater({
+    app,
+    ipcMain,
+    autoUpdater,
+    sendStatus: sendUpdateStatus,
+    isAllowed: (event) => isLocalOrigin(event.senderFrame?.url || event.sender?.getURL?.() || ''),
   });
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
     if (permission === 'midi' || permission === 'midiSysex') {

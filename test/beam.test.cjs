@@ -4,6 +4,7 @@
 
 const { app, BrowserWindow, ipcMain } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -15,6 +16,7 @@ const sharp = require('sharp');
 const { parseDefaultGateway, parseDefaultRoute, isTunnelInterface, classifyProbeError } = require('../electron/local-network.cjs');
 const { readPublicDomain, verifyPublicCert } = require('../electron/public-domain.cjs');
 const { restartServer } = require('../electron/server-lifecycle.cjs');
+const { setupUpdater, CHECK_DELAY_MS, CHECK_INTERVAL_MS } = require('../electron/updater.cjs');
 const { readUuid, setUuid, appUuid, findUuidOffset } = require('../scripts/macho-uuid.cjs');
 
 const ROOT = path.join(__dirname, '..');
@@ -828,6 +830,8 @@ async function checkDomainSettings() {
     restartCalls += 1;
     return { ok: true };
   });
+  ipcMain.handle('updater:version', () => '0.3.5');
+  ipcMain.handle('updater:status', () => null);
 
   try {
     fs.mkdirSync(certDir, { recursive: true });
@@ -1164,6 +1168,8 @@ async function checkDomainSettings() {
     check('domain settings checks run', false, err.message);
   } finally {
     ipcMain.removeHandler('beam:restart-server');
+    ipcMain.removeHandler('updater:version');
+    ipcMain.removeHandler('updater:status');
     if (dash) { try { dash.destroy(); } catch { /* already gone */ } }
     if (envDash) { try { envDash.destroy(); } catch { /* already gone */ } }
     if (proc) { try { proc.kill(); } catch { /* already gone */ } }
@@ -1239,6 +1245,229 @@ async function checkServerRestart() {
   );
 }
 
+async function checkUpdaterModule() {
+  const statuses = [];
+  const handlers = new Map();
+  const scheduled = [];
+  const repeated = [];
+  const autoUpdater = new EventEmitter();
+  autoUpdater.autoInstallOnAppQuit = false;
+  let checks = 0;
+  let installs = 0;
+  autoUpdater.checkForUpdates = () => { checks += 1; return Promise.resolve(); };
+  autoUpdater.quitAndInstall = () => { installs += 1; };
+  setupUpdater({
+    app: { isPackaged: true, getVersion: () => '0.3.5' },
+    ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
+    autoUpdater,
+    sendStatus: (status) => statuses.push(status),
+    isAllowed: (event) => event.allowed !== false,
+    schedule: (fn, ms) => scheduled.push({ fn, ms }),
+    repeat: (fn, ms) => repeated.push({ fn, ms }),
+  });
+  const allow = { allowed: true };
+  const deny = { allowed: false };
+  const checkResult = handlers.get('updater:check')(allow);
+  const deniedCheck = handlers.get('updater:check')(deny);
+  const deniedInstall = handlers.get('updater:install')(deny);
+  const installResult = handlers.get('updater:install')(allow);
+  const version = handlers.get('updater:version')();
+  const initialStatus = handlers.get('updater:status')();
+  const timersOk = scheduled.length === 1 && scheduled[0].ms === CHECK_DELAY_MS &&
+    repeated.length === 1 && repeated[0].ms === CHECK_INTERVAL_MS;
+  if (scheduled[0]) scheduled[0].fn();
+  if (repeated[0]) repeated[0].fn();
+  autoUpdater.emit('checking-for-update');
+  autoUpdater.emit('update-available', { version: '0.4.0' });
+  autoUpdater.emit('download-progress', { percent: 42.6 });
+  autoUpdater.emit('update-not-available');
+  autoUpdater.emit('update-downloaded', { version: '0.4.0' });
+  autoUpdater.emit('error', new Error('offline'));
+  const wantStatuses = [
+    { state: 'checking' },
+    { state: 'downloading', version: '0.4.0' },
+    { state: 'downloading', percent: 43 },
+    { state: 'current' },
+    { state: 'ready', version: '0.4.0' },
+    { state: 'error', message: 'offline' },
+  ];
+  const cachedStatus = handlers.get('updater:status')();
+  const wiringOk = autoUpdater.autoInstallOnAppQuit === true &&
+    version === '0.3.5' && initialStatus === null &&
+    JSON.stringify(cachedStatus) === JSON.stringify(wantStatuses[wantStatuses.length - 1]) &&
+    checkResult?.ok === true && installResult?.ok === true &&
+    deniedCheck?.ok === false && deniedCheck?.error === 'Not allowed' &&
+    deniedInstall?.ok === false && checks === 3 && installs === 1 && timersOk &&
+    JSON.stringify(statuses) === JSON.stringify(wantStatuses);
+  check(
+    'updater checks GitHub releases on start and every four hours, caches status, and guards restart',
+    wiringOk,
+    wiringOk ? 'wiring and events match' : JSON.stringify({ checks, installs, timersOk, initialStatus, cachedStatus, deniedCheck, deniedInstall, statuses }),
+  );
+
+  const devStatuses = [];
+  const devHandlers = new Map();
+  let devChecks = 0;
+  let devTimers = 0;
+  const devUpdater = new EventEmitter();
+  devUpdater.checkForUpdates = () => { devChecks += 1; return Promise.resolve(); };
+  devUpdater.quitAndInstall = () => {};
+  setupUpdater({
+    app: { isPackaged: false, getVersion: () => '0.3.5' },
+    ipcMain: { handle: (name, fn) => devHandlers.set(name, fn) },
+    autoUpdater: devUpdater,
+    sendStatus: (status) => devStatuses.push(status),
+    schedule: () => { devTimers += 1; },
+    repeat: () => { devTimers += 1; },
+  });
+  const devResult = devHandlers.get('updater:check')({ allowed: true });
+  const devStatus = devHandlers.get('updater:status')();
+  const devOk = devResult?.ok === true && devChecks === 0 && devTimers === 0 &&
+    JSON.stringify(devStatuses) === JSON.stringify([{ state: 'dev' }]) &&
+    JSON.stringify(devStatus) === JSON.stringify({ state: 'dev' });
+  check(
+    'updater check in a source copy reports that updates need the installed app',
+    devOk,
+    devOk ? 'dev mode only' : JSON.stringify({ devResult, devChecks, devTimers, devStatuses }),
+  );
+}
+
+function checkReleaseConfig() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const ok = pkg.build?.publish?.provider === 'github' &&
+    pkg.build?.publish?.owner === 'iamanthonyterry' && pkg.build?.publish?.repo === 'lifepoint-beam' &&
+    pkg.build?.mac?.target?.includes('dmg') && pkg.build?.mac?.target?.includes('zip') &&
+    pkg.build?.mac?.artifactName === 'LifepointBeam-${version}-mac.${ext}' &&
+    Boolean(pkg.dependencies?.['electron-updater']) &&
+    pkg.scripts?.['release:mac']?.includes('--publish always') &&
+    pkg.scripts?.['build:mac']?.includes('dmg zip') &&
+    !pkg.scripts?.['release:win'] &&
+    /tags:\s*\[['"]v\*['"]\]/.test(workflow) && /workflow_dispatch/.test(workflow) &&
+    workflow.includes('npm run release:mac') && workflow.includes('npm run build:mac') &&
+    workflow.includes('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}') &&
+    workflow.includes('macos-latest') && !workflow.includes('windows-latest');
+  check('release config publishes GitHub releases from version tags for Mac', ok);
+}
+
+async function checkUpdaterSettings() {
+  let checkCalls = 0;
+  let installCalls = 0;
+  let sender = null;
+  let currentStatus = null;
+  ipcMain.handle('updater:version', () => '0.3.5');
+  ipcMain.handle('updater:status', () => currentStatus);
+  ipcMain.handle('updater:check', (event) => {
+    checkCalls += 1;
+    sender = event.sender;
+    return { ok: true };
+  });
+  ipcMain.handle('updater:install', () => {
+    installCalls += 1;
+    return { ok: true };
+  });
+  const sendStatus = (status) => {
+    currentStatus = status;
+    sender.send('updater:status', status);
+  };
+  let appWin = null;
+  let browserWin = null;
+  try {
+    appWin = newAppWindow(`${HTTP}/console`);
+    const ready = await waitFor(() => page(appWin, `!document.getElementById('app').hidden && document.getElementById('conn').textContent === 'live'`), 8000);
+    if (!ready) throw new Error('updater dashboard did not start');
+    await page(appWin, `document.getElementById('settings-button').click(); true`);
+    const initial = await waitFor(() => page(appWin, `(() => {
+      const dlg = document.getElementById('settings-dialog');
+      const status = document.getElementById('update-status');
+      const btn = document.getElementById('update-button');
+      const row = document.getElementById('update-row');
+      return dlg.open && status.textContent === 'Version 0.3.5' ? {
+        status: status.textContent,
+        button: btn.textContent,
+        buttonHidden: btn.hidden || row.hidden,
+        inDialog: dlg.contains(status) && dlg.contains(btn),
+        disabled: btn.disabled,
+      } : false;
+    })()`), 4000);
+    check(
+      'Settings dialog shows the app version and a Check for updates button in the app',
+      Boolean(initial) && initial.inDialog && !initial.buttonHidden && initial.button === 'Check for updates' && !initial.disabled,
+      JSON.stringify(initial),
+    );
+    await page(appWin, `document.getElementById('update-button').click(); true`);
+    const checked = await waitFor(() => checkCalls === 1, 2000);
+    const checkingView = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Checking for updates…'`), 2000);
+    sendStatus({ state: 'downloading', version: '0.3.6' });
+    const downloading = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Downloading update…'`), 2000);
+    sendStatus({ state: 'downloading', percent: 42 });
+    const progress = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Downloading update 42%'`), 2000);
+    sendStatus({ state: 'current' });
+    const current = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Up to date'`), 2000);
+    sendStatus({ state: 'error', message: 'offline' });
+    const failed = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Update check failed'`), 2000);
+    sendStatus({ state: 'ready', version: '0.3.6' });
+    const readyView = await waitFor(() => page(appWin, `(() => {
+      const status = document.getElementById('update-status').textContent;
+      const btn = document.getElementById('update-button');
+      const toast = document.getElementById('settings-status');
+      return status === 'Version 0.3.5 — Update 0.3.6 ready' && btn.textContent === 'Restart to update' ? {
+        status, button: btn.textContent,
+        toast: !toast.hidden ? toast.textContent : '',
+      } : false;
+    })()`), 2000);
+    appWin.webContents.reload();
+    const reloaded = await waitFor(() => page(appWin, `!document.getElementById('app').hidden && document.getElementById('conn').textContent === 'live'`), 8000);
+    if (reloaded) await page(appWin, `document.getElementById('settings-button').click(); true`);
+    const restored = reloaded && await waitFor(() => page(appWin, `(() => {
+      const dlg = document.getElementById('settings-dialog');
+      const status = document.getElementById('update-status').textContent;
+      const btn = document.getElementById('update-button');
+      return dlg.open && status === 'Version 0.3.5 — Update 0.3.6 ready' && btn.textContent === 'Restart to update' ? {
+        status, button: btn.textContent,
+      } : false;
+    })()`), 4000);
+    await page(appWin, `document.getElementById('update-button').click(); true`);
+    const installDone = await waitFor(() => installCalls === 1, 2000);
+    check(
+      'Settings updates show checking, progress, current, error and ready, keep ready after reload, then restart to update',
+      checked && Boolean(checkingView) && Boolean(downloading) && Boolean(progress) && Boolean(current) && Boolean(failed) &&
+        Boolean(readyView) && readyView.toast.includes('Update ready') && Boolean(restored) && Boolean(installDone),
+      JSON.stringify({ checked, checkingView, downloading, progress, current, failed, readyView, restored, installDone }),
+    );
+    appWin.destroy();
+    appWin = null;
+
+    browserWin = newWindow(`${HTTP}/console`, { backgroundThrottling: false });
+    const browserReady = await waitFor(() => page(browserWin, `!document.getElementById('app').hidden && document.getElementById('conn').textContent === 'live'`), 8000);
+    if (!browserReady) throw new Error('browser dashboard did not start');
+    await page(browserWin, `document.getElementById('settings-button').click(); true`);
+    const browserView = await waitFor(() => page(browserWin, `(() => {
+      const dlg = document.getElementById('settings-dialog');
+      const status = document.getElementById('update-status');
+      const row = document.getElementById('update-row');
+      return dlg.open && status.textContent === 'Open the Lifepoint Beam app to check for updates.' && row.hidden ? {
+        status: status.textContent, rowHidden: row.hidden,
+      } : false;
+    })()`), 4000);
+    check(
+      'Settings in a web browser says to open the app to check for updates',
+      Boolean(browserView),
+      JSON.stringify(browserView),
+    );
+    browserWin.destroy();
+    browserWin = null;
+  } finally {
+    ipcMain.removeHandler('updater:version');
+    ipcMain.removeHandler('updater:status');
+    ipcMain.removeHandler('updater:check');
+    ipcMain.removeHandler('updater:install');
+    if (appWin) { try { appWin.destroy(); } catch { /* already gone */ } }
+    if (browserWin) { try { browserWin.destroy(); } catch { /* already gone */ } }
+    await sleep(200);
+  }
+}
+
 async function run() {
   await app.whenReady();
   await startServer();
@@ -1247,6 +1476,9 @@ async function run() {
   await checkPublicDomainMode();
   await checkDomainSettings();
   await checkServerRestart();
+  await checkUpdaterModule();
+  checkReleaseConfig();
+  await checkUpdaterSettings();
 
   if (process.platform === 'darwin') {
     const stockExe = fs.readFileSync(process.execPath);

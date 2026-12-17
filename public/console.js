@@ -2190,6 +2190,86 @@ useLocalBtn.onclick = async () => {
   await applyDomainChange(out);
 };
 
+// ---------- updates ----------
+
+(function setupUpdates() {
+  const section = document.getElementById('updates-section');
+  const statusEl = document.getElementById('update-status');
+  const button = document.getElementById('update-button');
+  const row = document.getElementById('update-row');
+  if (!section || !statusEl || !button || !row) return;
+  const updater = window.beamNative?.updater;
+  if (!updater) {
+    statusEl.textContent = 'Open the Lifepoint Beam app to check for updates.';
+    row.hidden = true;
+    return;
+  }
+  let versionText = 'Version —';
+  let lastStatus = null;
+  let statusFromEvent = false;
+  const label = (s) => {
+    switch (s?.state) {
+      case 'checking': return 'Checking for updates…';
+      case 'downloading': return 'Downloading update' + (s.percent != null ? ' ' + s.percent + '%' : '…');
+      case 'ready': return 'Update ' + s.version + ' ready';
+      case 'current': return 'Up to date';
+      case 'dev': return 'Updates only work in the installed app';
+      case 'error': return 'Update check failed';
+      default: return '';
+    }
+  };
+  const render = () => {
+    const suffix = label(lastStatus);
+    statusEl.textContent = versionText + (suffix ? ' — ' + suffix : '');
+    const checking = lastStatus?.state === 'checking';
+    button.textContent = lastStatus?.state === 'ready' ? 'Restart to update' : 'Check for updates';
+    button.disabled = checking;
+  };
+  const applyStatus = (status, announce = false) => {
+    if (!status) return;
+    lastStatus = status;
+    render();
+    if (announce && status.state === 'ready') toast('Update ready — restart to install');
+  };
+  const showError = () => {
+    lastStatus = { state: 'error' };
+    render();
+  };
+  updater.onStatus((status) => {
+    statusFromEvent = true;
+    applyStatus(status, true);
+  });
+  Promise.resolve()
+    .then(() => updater.status())
+    .then((status) => { if (!statusFromEvent) applyStatus(status); })
+    .catch(() => {});
+  Promise.resolve()
+    .then(() => updater.version())
+    .then((value) => { versionText = 'Version ' + (value || '—'); })
+    .catch(() => { versionText = 'Version unknown'; })
+    .finally(render);
+  button.onclick = async () => {
+    if (lastStatus?.state === 'ready') {
+      try {
+        const result = await updater.install();
+        if (result && result.ok === false) showError();
+      } catch {
+        showError();
+      }
+      return;
+    }
+    if (lastStatus?.state === 'checking') return;
+    lastStatus = { state: 'checking' };
+    render();
+    try {
+      const result = await updater.check();
+      if (result && result.ok === false) showError();
+    } catch {
+      showError();
+    }
+  };
+})();
+
 // ---------- host lock ----------
 
 const lockDialog = document.getElementById('lock-dialog');

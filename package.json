@@ -1,6 +1,6 @@
 {
   "name": "lifepoint-beam",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "private": true,
   "description": "Phone light show and camera feeds for the laptop",
   "type": "module",
@@ -12,7 +12,8 @@
     "test": "electron test/beam.test.cjs",
     "dist": "electron-builder",
     "build:mac": "electron-builder --mac dmg zip --arm64",
-    "release:mac": "electron-builder --mac dmg zip --arm64 --publish always"
+    "release:mac": "electron-builder --mac dmg zip --arm64 --publish always",
+    "setup": "node scripts/setup.js"
   },
   "dependencies": {
     "electron-updater": "^6.8.11",
@@ -37,6 +38,8 @@
     "asarUnpack": [
       "make-cert.sh",
       "**/node_modules/grandi/**",
+      "**/node_modules/@grandi/**",
+      "**/node_modules/node-syphon/dist/bin/**",
       "**/node_modules/sharp/**",
       "**/node_modules/@img/**"
     ],
@@ -55,7 +58,14 @@
       "artifactName": "LifepointBeam-${version}-mac.${ext}",
       "extendInfo": {
         "NSLocalNetworkUsageDescription": "Lifepoint Beam uses the local network to find and connect to phones on the same Wi-Fi."
-      }
+      },
+      "extraFiles": [
+        {
+          "from": "node_modules/node-syphon/dist/Frameworks/Syphon.framework",
+          "to": "Frameworks/Syphon.framework"
+        }
+      ],
+      "x64ArchFiles": "Contents/{Frameworks/Syphon.framework/**,Resources/app.asar.unpacked/node_modules/node-syphon/dist/bin/syphon.node,Resources/app.asar.unpacked/node_modules/@grandi/**}"
     },
     "win": {
       "target": [
@@ -66,5 +76,8 @@
   "devDependencies": {
     "electron": "^45.7.0",
     "electron-builder": "25.1.8"
+  },
+  "optionalDependencies": {
+    "node-syphon": "1.5.1"
   }
 }

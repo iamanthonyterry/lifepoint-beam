@@ -10,6 +10,19 @@ const ui = {
   recover: document.getElementById('recover'),
   selfview: document.getElementById('selfview'),
   flash: document.getElementById('flash'),
+  splash: document.querySelector('.splash'),
+  teamView: document.getElementById('team-view'),
+  teamBadge: document.getElementById('team-badge'),
+  teamName: document.getElementById('team-name'),
+  teamNote: document.getElementById('team-note'),
+  teamPlayer: document.getElementById('team-player'),
+  quizView: document.getElementById('quiz-view'),
+  quizPlayer: document.getElementById('quiz-player'),
+  quizProgress: document.getElementById('quiz-progress'),
+  quizQuestion: document.getElementById('quiz-question'),
+  quizOptions: document.getElementById('quiz-options'),
+  quizResult: document.getElementById('quiz-result'),
+  quizScore: document.getElementById('quiz-score'),
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -33,7 +46,10 @@ let speak = null;
 
 // What the host asked for. Light only is the default: the camera opens for the
 // light, but no video goes to the laptop, so the Wi-Fi stays free for many phones.
-const conf = { lightMode: 'auto', video: 'off', color: 'white', quality: 'low', qualities: null, facing: 'environment' };
+const conf = {
+  lightMode: 'auto', video: 'off', color: 'white', quality: 'low', qualities: null,
+  facing: 'environment', mode: 'show', team: null, quiz: null, name: '',
+};
 
 // Screen light colours. The camera light is always white.
 const COLORS = { white: '#ffffff', warm: '#ffd9a0', red: '#ff2d2d', blue: '#2d7bff' };
@@ -41,7 +57,7 @@ const COLORS = { white: '#ffffff', warm: '#ffd9a0', red: '#ff2d2d', blue: '#2d7b
 function applyColor() {
   document.documentElement.style.setProperty('--flash', COLORS[conf.color] || COLORS.white);
 }
-const needCamera = () => conf.video === 'on' || conf.lightMode !== 'screen';
+const needCamera = () => conf.mode === 'show' && (conf.video === 'on' || conf.lightMode !== 'screen');
 
 // ---------- clock ----------
 
@@ -523,6 +539,14 @@ function listen() {
     if (conf.video === 'on' && track) sendOffer();
   };
 
+  speak.addEventListener('hello', (event) => {
+    const { name } = JSON.parse(event.data);
+    if (name) {
+      conf.name = name;
+      renderName();
+    }
+  });
+
   speak.addEventListener('answer', async (event) => {
     const { sdp, offerId } = JSON.parse(event.data);
     // Take one answer, for the newest offer. A second answer - from a second
@@ -555,6 +579,28 @@ function listen() {
     if (msg.action === 'lightMode') {
       conf.lightMode = msg.mode === 'screen' ? 'screen' : 'auto';
       await applySettings();
+    }
+    if (msg.action === 'mode') {
+      const next = ['show', 'teams', 'quiz'].includes(msg.mode) ? msg.mode : 'show';
+      if (next !== conf.mode) {
+        conf.mode = next;
+        if (next === 'quiz') quizLocalAnswer = null;
+        applyModeView();
+        await applySettings();
+        report();
+      }
+    }
+    if (msg.action === 'name') {
+      conf.name = msg.name || '';
+      renderName();
+    }
+    if (msg.action === 'team') {
+      conf.team = msg.team || null;
+      if (conf.mode === 'teams') renderTeam();
+    }
+    if (msg.action === 'quiz') {
+      conf.quiz = msg.quiz || null;
+      if (conf.mode === 'quiz') renderQuiz();
     }
     if (msg.action === 'pattern') {
       show.pattern = msg.pattern || 'all';
@@ -596,6 +642,7 @@ async function report() {
           rtt: clock.rtt,
           synced: clock.synced,
           hidden: document.visibilityState === 'hidden',
+          mode: conf.mode,
           ua: navigator.userAgent,
           at: Date.now(),
         },
@@ -639,6 +686,152 @@ async function blinkScreen(times = 3, onMs = 300, offMs = 240) {
   }
 }
 
+// ---------- modes: teams and quiz ----------
+
+const QUIZ_LETTERS = ['A', 'B', 'C', 'D'];
+let quizLocalAnswer = null; // { questionId, option } until the laptop confirms
+
+function renderName() {
+  const text = conf.name ? `You are ${conf.name}` : '';
+  for (const el of [ui.teamPlayer, ui.quizPlayer]) {
+    if (!el) continue;
+    el.textContent = text;
+    el.hidden = !text;
+  }
+}
+
+function applyModeView() {
+  const mode = conf.mode;
+  renderName();
+  if (ui.splash) ui.splash.hidden = mode !== 'show';
+  if (ui.teamView) ui.teamView.hidden = mode !== 'teams';
+  if (ui.quizView) ui.quizView.hidden = mode !== 'quiz';
+  if (mode !== 'show') {
+    stopShow();
+    setDesiredLight(false);
+    if (track) tryTorch(false).catch(() => {});
+  }
+  if (mode === 'teams') renderTeam();
+  if (mode === 'quiz') renderQuiz();
+}
+
+function renderTeam() {
+  if (!ui.teamView) return;
+  const team = conf.team;
+  if (!team) {
+    ui.teamBadge.textContent = '?';
+    ui.teamBadge.style.background = '';
+    ui.teamName.textContent = 'Waiting for teams';
+    ui.teamNote.textContent = 'The host will pick teams soon.';
+    return;
+  }
+  ui.teamBadge.textContent = String(team.number);
+  ui.teamBadge.style.background = team.color || '#5aa9ff';
+  ui.teamName.textContent = team.name;
+  ui.teamNote.textContent = `Team ${team.number} of ${team.total}`;
+}
+
+function renderQuiz() {
+  if (!ui.quizView) return;
+  renderName();
+  const q = conf.quiz;
+  ui.quizOptions.replaceChildren();
+  ui.quizResult.textContent = '';
+  ui.quizScore.textContent = '';
+  if (!q || !q.active || q.phase === 'idle') {
+    ui.quizProgress.textContent = '';
+    ui.quizQuestion.textContent = 'Waiting for the quiz to start.';
+    if (q && q.yourScore) ui.quizScore.textContent = `Your score: ${q.yourScore}`;
+    return;
+  }
+
+  if (q.phase === 'scores') {
+    ui.quizProgress.textContent = 'Scoreboard';
+    ui.quizQuestion.textContent = 'Final scores';
+    const list = document.createElement('ol');
+    list.className = 'quiz-score-list';
+    for (const row of q.scores || []) {
+      const li = document.createElement('li');
+      if (row.mine) li.className = 'mine';
+      const name = document.createElement('span');
+      name.textContent = row.name + (row.mine ? ' (you)' : '');
+      const score = document.createElement('strong');
+      score.textContent = String(row.score);
+      li.append(name, score);
+      list.append(li);
+    }
+    ui.quizOptions.append(list);
+    ui.quizResult.textContent = `Your score: ${q.yourScore ?? 0}`;
+    return;
+  }
+
+  const question = q.question;
+  if (!question) return;
+  ui.quizProgress.textContent = `Question ${q.index + 1} of ${q.total}`;
+  ui.quizQuestion.textContent = question.text;
+  if (quizLocalAnswer && quizLocalAnswer.questionId !== question.id) quizLocalAnswer = null;
+  const local = quizLocalAnswer && quizLocalAnswer.questionId === question.id ? quizLocalAnswer.option : null;
+  const chosen = Number.isInteger(q.yourAnswer) ? q.yourAnswer : local;
+  const revealed = q.phase === 'revealed';
+  question.options.forEach((text, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quiz-option';
+    if (chosen === i) btn.classList.add('chosen');
+    if (revealed && q.correct === i) btn.classList.add('correct');
+    if (revealed && chosen === i && q.correct !== i) btn.classList.add('wrong');
+    btn.disabled = revealed || chosen !== null;
+    btn.dataset.option = String(i);
+    const letter = document.createElement('span');
+    letter.className = 'letter';
+    letter.textContent = QUIZ_LETTERS[i] || String(i + 1);
+    const label = document.createElement('span');
+    label.textContent = text;
+    btn.append(letter, label);
+    btn.onclick = () => answerQuestion(question.id, i);
+    ui.quizOptions.append(btn);
+  });
+  if (revealed) {
+    const right = QUIZ_LETTERS[q.correct] || String((q.correct ?? 0) + 1);
+    if (chosen === null) ui.quizResult.textContent = `Correct answer: ${right}.`;
+    else if (chosen === q.correct) ui.quizResult.textContent = 'Correct! +1';
+    else ui.quizResult.textContent = `Not this time. Correct answer: ${right}.`;
+  } else if (chosen !== null) {
+    ui.quizResult.textContent = 'Answer locked in.';
+  } else {
+    ui.quizResult.textContent = 'Choose your answer.';
+  }
+  ui.quizScore.textContent = `Your score: ${q.yourScore ?? 0}`;
+}
+
+async function answerQuestion(questionId, option) {
+  const q = conf.quiz;
+  if (!q?.active || q.phase !== 'question') return;
+  if (Number.isInteger(q.yourAnswer) || (quizLocalAnswer && quizLocalAnswer.questionId === questionId)) return;
+  quizLocalAnswer = { questionId, option };
+  renderQuiz();
+  try {
+    const res = await fetch('/api/quiz/answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, questionId, option }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (out.ok) {
+      if (conf.quiz) conf.quiz.yourAnswer = out.option ?? option;
+      renderQuiz();
+    } else {
+      quizLocalAnswer = null;
+      renderQuiz();
+      ui.quizResult.textContent = out.error || 'Could not send the answer.';
+    }
+  } catch {
+    quizLocalAnswer = null;
+    renderQuiz();
+    ui.quizResult.textContent = 'Could not reach the laptop. Try again.';
+  }
+}
+
 // ---------- what the host asks for ----------
 
 async function loadSettings() {
@@ -652,6 +845,7 @@ async function loadSettings() {
       conf.qualities = info.qualities || null;
       show.pattern = info.settings.pattern || 'all';
     }
+    conf.mode = ['show', 'teams', 'quiz'].includes(info.mode) ? info.mode : 'show';
   } catch {
     /* keep the defaults: light only, camera light */
   }
@@ -710,6 +904,7 @@ async function begin() {
   try {
     await loadSettings();
     applyColor();
+    applyModeView();
     if (needCamera()) await openCamera();
 
     if (track) {

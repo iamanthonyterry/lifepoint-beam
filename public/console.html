@@ -32,7 +32,51 @@
     </main>
 
     <aside class="side">
-      <section class="panel">
+      <section class="panel" id="mode-panel">
+        <h2>Mode</h2>
+        <div class="seg" id="app-mode" role="group" aria-label="App mode">
+          <button data-mode="show" class="on">Light show</button>
+          <button data-mode="teams">Team picker</button>
+          <button data-mode="quiz">Quiz</button>
+        </div>
+        <div class="hint" id="mode-hint">Phones blink on the beat and send the camera feed.</div>
+      </section>
+
+      <section class="panel" id="teams-panel" hidden>
+        <h2>Team picker</h2>
+        <div class="field-row">
+          <label>Teams <input id="team-count" type="number" min="2" max="12" step="1" value="4" /></label>
+        </div>
+        <div class="hint left">Team names</div>
+        <div class="stack team-names" id="team-names"></div>
+        <button class="primary wide" id="shuffle-teams">Shuffle teams</button>
+        <div class="status" id="team-status">No teams picked yet</div>
+        <div class="team-list" id="team-list"></div>
+        <div class="hint">Each phone shows its team name and number. Phones that join after the shuffle go to the team with the fewest phones.</div>
+      </section>
+
+      <section class="panel" id="quiz-panel" hidden>
+        <h2>Quiz</h2>
+        <div id="quiz-editor">
+          <div class="q-list" id="quiz-questions"></div>
+          <div class="btn-row">
+            <button class="small" id="add-question">Add question</button>
+            <button class="small primary" id="save-quiz">Save questions</button>
+          </div>
+        </div>
+        <div class="quiz-controls" id="quiz-controls">
+          <button class="primary" id="quiz-start">Start quiz</button>
+          <button id="quiz-reveal">Reveal answer</button>
+          <button id="quiz-next">Next question</button>
+          <button id="quiz-scores">Scoreboard</button>
+        </div>
+        <button class="small wide" id="quiz-end">End quiz</button>
+        <div class="status" id="quiz-status">Add questions, then save them.</div>
+        <div class="quiz-live" id="quiz-live"></div>
+        <div class="quiz-board" id="quiz-board"></div>
+      </section>
+
+      <section class="panel show-only">
         <h2>Tempo</h2>
         <div class="bpm-row">
           <button class="step" id="bpm-down" aria-label="Slower">&minus;</button>
@@ -56,7 +100,7 @@
         <div class="status" id="beat-status">idle</div>
       </section>
 
-      <section class="panel">
+      <section class="panel show-only">
         <h2>MIDI clock</h2>
         <button class="small wide" id="midi-connect">Connect MIDI</button>
         <div class="status" id="midi-status">Not connected</div>
@@ -79,14 +123,26 @@
           <span id="prog-name">Nothing selected</span>
         </div>
         <button class="small wide" id="flip-camera" disabled>Flip camera</button>
-        <button class="wide" id="new-output">Open output window</button>
+        <div class="hint left">New output</div>
+        <div class="field-row output-add">
+          <select id="output-kind" aria-label="Output type">
+            <option value="window">Screen window</option>
+            <option value="ndi">NDI</option>
+            <option value="syphon">Syphon</option>
+          </select>
+          <button class="primary" id="new-output">Add output</button>
+        </div>
+        <div class="field-row">
+          <label>NDI size
+            <select id="ndi-size" aria-label="NDI output size">
+              <option value="720">1280 × 720</option>
+              <option value="1080">1920 × 1080 (Full HD)</option>
+              <option value="4k">3840 × 2160 (4K)</option>
+            </select>
+          </label>
+        </div>
         <div class="outputs" id="outputs"></div>
         <button class="small wide" id="fill">Fill screen</button>
-        <div class="ndi-row">
-          <span class="dot" id="ndi-dot"></span>
-          <span id="ndi-state">NDI off</span>
-          <button class="small" id="ndi-toggle">Start</button>
-        </div>
         <div class="hint left">Join QR on output</div>
         <div class="seg tight" id="qr-mode" role="group" aria-label="Join QR on output">
           <button data-qr="off" class="on">Off</button>
@@ -97,7 +153,7 @@
         <button class="small wide" id="clear-program">Clear</button>
       </section>
 
-      <section class="panel">
+      <section class="panel show-only">
         <h2>Lighting</h2>
         <div class="hint left">Flash length</div>
         <div class="field-row flash-row">
@@ -145,7 +201,7 @@
         <button class="wide" id="blink-all">Blink all</button>
       </section>
 
-      <section class="panel">
+      <section class="panel show-only">
         <h2>Phones</h2>
         <div class="seg" id="video-mode">
           <button data-video="off" class="on">Light only</button>

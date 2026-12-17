@@ -67,9 +67,97 @@ fetch('/api/info')
   })
   .catch(() => {});
 
+// ---------- stage: team board and quiz screen ----------
+
+const stageEl = document.getElementById('stage');
+const stage = { mode: 'show', teams: null, quiz: null, scores: [] };
+const LETTERS = ['A', 'B', 'C', 'D'];
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function renderStage() {
+  stageEl.replaceChildren();
+  if (stage.mode === 'show') {
+    stageEl.hidden = true;
+    return;
+  }
+  stageEl.hidden = false;
+
+  if (stage.mode === 'teams') {
+    const teams = stage.teams?.teams || [];
+    stageEl.append(el('div', 'stage-title', 'Team picker'));
+    if (!teams.length || !stage.teams?.dealt) {
+      stageEl.append(el('div', 'stage-sub', 'Waiting for the host to pick teams.'));
+      return;
+    }
+    const grid = el('div', 'stage-teams');
+    for (const team of teams) {
+      const card = el('div', 'stage-team');
+      card.style.setProperty('--team', team.color || '#5aa9ff');
+      card.append(el('div', 'stage-team-num', `#${team.number}`));
+      card.append(el('div', 'stage-team-name', team.name));
+      const members = team.members || [];
+      const names = members.map((m) => m.name).join(', ');
+      card.append(el('div', 'stage-team-members', members.length ? names : 'No phones yet'));
+      grid.append(card);
+    }
+    stageEl.append(grid);
+    return;
+  }
+
+  const q = stage.quiz;
+  if (!q || !q.active || q.phase === 'idle') {
+    stageEl.append(el('div', 'stage-title', 'Quiz'));
+    stageEl.append(el('div', 'stage-sub', 'Get ready. The first question comes next.'));
+    return;
+  }
+  if (q.phase === 'scores') {
+    stageEl.append(el('div', 'stage-title', 'Scoreboard'));
+    const board = el('div', 'stage-board');
+    if (!stage.scores.length) board.append(el('div', 'stage-sub', 'No scores yet.'));
+    stage.scores.forEach((row, i) => {
+      const line = el('div', 'stage-board-row' + (i < 3 ? ' top' : ''));
+      line.append(el('span', 'rank', String(i + 1)));
+      line.append(el('span', 'sname', row.name));
+      line.append(el('span', 'score', String(row.score)));
+      board.append(line);
+    });
+    stageEl.append(board);
+    return;
+  }
+  const question = q.question;
+  if (!question) return;
+  stageEl.append(el('div', 'stage-sub', `Question ${q.index + 1} of ${q.total}`));
+  stageEl.append(el('div', 'stage-question', question.text));
+  const options = el('div', 'stage-options');
+  const revealed = q.phase === 'revealed';
+  question.options.forEach((text, i) => {
+    const row = el('div', 'stage-option');
+    if (revealed && question.correct === i) row.classList.add('correct');
+    row.append(el('span', 'letter', LETTERS[i] || String(i + 1)));
+    row.append(el('span', 'opt-text', text));
+    if (revealed) row.append(el('span', 'count', `${q.counts?.[i] || 0} answered`));
+    options.append(row);
+  });
+  stageEl.append(options);
+}
+
 addEventListener('message', (event) => {
-  if (event.data?.type !== 'qr') return;
-  setQrMode(event.data.mode, event.data);
+  const data = event.data;
+  if (!data) return;
+  if (data.type === 'qr') setQrMode(data.mode, data);
+  if (data.type === 'stage') {
+    stage.mode = ['show', 'teams', 'quiz'].includes(data.mode) ? data.mode : 'show';
+    stage.teams = data.teams || null;
+    stage.quiz = data.quiz || null;
+    stage.scores = Array.isArray(data.scores) ? data.scores : [];
+    renderStage();
+  }
 });
 
 // Click anywhere for fullscreen, which is what you want on a projector.

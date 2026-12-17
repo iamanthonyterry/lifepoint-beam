@@ -19,6 +19,7 @@ import QRCode from 'qrcode';
 import sharp from 'sharp';
 import { WebSocketServer } from 'ws';
 import publicDomainConfig from './electron/public-domain.cjs';
+import syphonModule from './electron/syphon.cjs';
 
 const { PUBLIC_DOMAIN_FILE, certFile, keyFile, normalizePublicDomain, publicDomainFile, readPublicDomain, writePublicSettings, verifyPublicCert, verifyPublicTrust } = publicDomainConfig;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -219,6 +220,225 @@ const QUALITIES = {
 };
 const COLORS = ['white', 'warm', 'red', 'blue'];
 
+// ---------- app modes: light show, team picker, quiz ----------
+// The light show is the default. The team picker deals phones into teams at
+// random. The quiz sends a question to the phones, takes one answer from each
+// phone, and keeps a score for each phone.
+const MODES = ['show', 'teams', 'quiz'];
+const TEAM_COLORS = ['#5aa9ff', '#ff7a59', '#38d39f', '#f5c451', '#c084fc', '#ff5c8a', '#4dd4e8', '#a3e635', '#fb923c', '#f87171', '#818cf8', '#2dd4bf'];
+const MAX_TEAMS = 12;
+const MAX_QUESTIONS = 100;
+
+function defaultTeamNames(count) {
+  return Array.from({ length: count }, (_, i) => `Team ${i + 1}`);
+}
+
+const beam = {
+  mode: 'show',
+  teams: { count: 4, names: defaultTeamNames(4), dealt: false },
+  // answers: question id -> { phone id: option index }
+  quiz: { questions: [], active: false, index: -1, phase: 'idle', answers: {}, nextId: 1 },
+};
+
+const shortPhoneId = (id) => String(id || '').replace(/-/g, '').slice(-4).toUpperCase();
+const phoneLabel = (entry) => entry.name || `${entry.platform || 'Phone'} ${shortPhoneId(entry.id)}`;
+
+// Each phone gets a random silly game name when it joins. The host can still
+// change it in Name and group. Names stay unique among the connected phones.
+const SILLY_FIRST = [
+  'Wobbly', 'Sneaky', 'Giggling', 'Sleepy', 'Fuzzy', 'Bouncy', 'Grumpy', 'Sparkly',
+  'Soggy', 'Cheeky', 'Dizzy', 'Fluffy', 'Zippy', 'Clumsy', 'Jolly', 'Peppy',
+  'Squishy', 'Twirly', 'Muddy', 'Snappy', 'Wiggly', 'Chirpy', 'Dozy', 'Nifty',
+];
+const SILLY_SECOND = [
+  'Pickle', 'Penguin', 'Noodle', 'Llama', 'Donut', 'Sock', 'Waffle', 'Badger',
+  'Pancake', 'Taco', 'Muffin', 'Goose', 'Potato', 'Narwhal', 'Cactus', 'Pretzel',
+  'Otter', 'Banana', 'Pigeon', 'Sprinkle', 'Biscuit', 'Turnip', 'Walrus', 'Flamingo',
+];
+
+function newSillyName(excludeId = '') {
+  const used = new Set();
+  for (const c of CLIENTS.values()) {
+    if (c.id !== excludeId && c.name) used.add(c.name);
+  }
+  for (let i = 0; i < 60; i += 1) {
+    const a = SILLY_FIRST[Math.floor(Math.random() * SILLY_FIRST.length)];
+    const b = SILLY_SECOND[Math.floor(Math.random() * SILLY_SECOND.length)];
+    const name = `${a} ${b}`;
+    if (!used.has(name)) return name;
+  }
+  return `${SILLY_FIRST[Math.floor(Math.random() * SILLY_FIRST.length)]} ${Math.floor(Math.random() * 90 + 10)}`;
+}
+
+function newEntry(id, ua) {
+  return {
+    id, ua, platform: platformOf(ua), caps: null, res: null, seen: Date.now(),
+    index: 0, name: newSillyName(), group: null, team: null,
+  };
+}
+
+function teamInfo(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= beam.teams.count) return null;
+  return {
+    number: index + 1,
+    name: beam.teams.names[index] || `Team ${index + 1}`,
+    color: TEAM_COLORS[index % TEAM_COLORS.length],
+    total: beam.teams.count,
+  };
+}
+
+function teamsState() {
+  const teams = [];
+  for (let i = 0; i < beam.teams.count; i += 1) {
+    const members = [];
+    for (const entry of CLIENTS.values()) {
+      if (entry.team === i) members.push({ id: entry.id, name: phoneLabel(entry), online: Boolean(entry.res) });
+    }
+    teams.push({
+      number: i + 1,
+      name: beam.teams.names[i] || `Team ${i + 1}`,
+      color: TEAM_COLORS[i % TEAM_COLORS.length],
+      members,
+    });
+  }
+  return { count: beam.teams.count, names: [...beam.teams.names], dealt: beam.teams.dealt, teams };
+}
+
+function scoreFor(phoneId) {
+  let score = 0;
+  for (const q of beam.quiz.questions) {
+    const answers = beam.quiz.answers[q.id];
+    if (answers && answers[phoneId] === q.correct) score += 1;
+  }
+  return score;
+}
+
+function scoreboard() {
+  const rows = [];
+  for (const entry of CLIENTS.values()) {
+    rows.push({ id: entry.id, name: phoneLabel(entry), score: scoreFor(entry.id), online: Boolean(entry.res) });
+  }
+  rows.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return rows;
+}
+
+function currentQuestion() {
+  const q = beam.quiz.questions[beam.quiz.index];
+  return q || null;
+}
+
+function publicQuestion(q) {
+  return q ? { id: q.id, text: q.text, options: [...q.options] } : null;
+}
+
+function phoneQuizState(entry) {
+  const q = beam.quiz.active ? currentQuestion() : null;
+  const answers = q ? beam.quiz.answers[q.id] || {} : {};
+  const state = {
+    active: beam.quiz.active,
+    phase: beam.quiz.phase,
+    index: beam.quiz.index,
+    total: beam.quiz.questions.length,
+    question: q ? publicQuestion(q) : null,
+    yourAnswer: q && Number.isInteger(answers[entry.id]) ? answers[entry.id] : null,
+    yourScore: scoreFor(entry.id),
+    correct: beam.quiz.active && beam.quiz.phase === 'revealed' && q ? q.correct : null,
+    answeredCount: Object.keys(answers).length,
+  };
+  if (beam.quiz.active && beam.quiz.phase === 'scores') {
+    state.scores = scoreboard().slice(0, 12).map((r) => ({ name: r.name, score: r.score, mine: r.id === entry.id }));
+  }
+  return state;
+}
+
+function quizConsoleState() {
+  const q = beam.quiz.active ? currentQuestion() : null;
+  const answers = q ? beam.quiz.answers[q.id] || {} : {};
+  const counts = q ? q.options.map((_, i) => Object.values(answers).filter((a) => a === i).length) : [];
+  const responses = q
+    ? Object.entries(answers).map(([id, option]) => {
+        const entry = CLIENTS.get(id);
+        return { id, name: entry ? phoneLabel(entry) : shortPhoneId(id), option };
+      })
+    : [];
+  return {
+    active: beam.quiz.active,
+    phase: beam.quiz.phase,
+    index: beam.quiz.index,
+    total: beam.quiz.questions.length,
+    questions: beam.quiz.questions.map((x) => ({ id: x.id, text: x.text, options: [...x.options], correct: x.correct })),
+    question: q ? { id: q.id, text: q.text, options: [...q.options], correct: q.correct } : null,
+    counts,
+    answered: Object.keys(answers).length,
+    responses,
+    scores: scoreboard(),
+  };
+}
+
+function sendToPhone(entry, msg) {
+  if (entry?.res) sseSend(entry.res, 'command', msg);
+}
+
+function sendModeToPhone(entry) {
+  if (!entry?.res) return;
+  sendToPhone(entry, { action: 'mode', mode: beam.mode });
+  if (beam.mode === 'teams') sendToPhone(entry, { action: 'team', team: teamInfo(entry.team) });
+  if (beam.mode === 'quiz') sendToPhone(entry, { action: 'quiz', quiz: phoneQuizState(entry) });
+}
+
+function pushModeToConsoles() {
+  toConsoles('mode', { mode: beam.mode });
+  toConsoles('teams', teamsState());
+  toConsoles('quiz', quizConsoleState());
+}
+
+function pushTeams() {
+  toConsoles('teams', teamsState());
+  for (const entry of CLIENTS.values()) sendToPhone(entry, { action: 'team', team: teamInfo(entry.team) });
+}
+
+function pushQuiz() {
+  toConsoles('quiz', quizConsoleState());
+  for (const entry of CLIENTS.values()) {
+    if (entry.res) sendToPhone(entry, { action: 'quiz', quiz: phoneQuizState(entry) });
+  }
+}
+
+function cleanTeamName(value, index) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 24) || `Team ${index + 1}`;
+}
+
+// Shuffle the phones in random order, then deal them one by one. Team sizes
+// stay even, and no phone knows its team until the host presses Shuffle.
+function shuffleTeams() {
+  const online = [...CLIENTS.values()].filter((entry) => entry.res);
+  for (let i = online.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [online[i], online[j]] = [online[j], online[i]];
+  }
+  online.forEach((entry, i) => {
+    entry.team = i % beam.teams.count;
+  });
+  for (const entry of CLIENTS.values()) {
+    if (!entry.res || !Number.isInteger(entry.team)) entry.team = null;
+  }
+  beam.teams.dealt = online.length > 0;
+  pushTeams();
+}
+
+// A phone that joins after the deal goes to the team with the fewest phones.
+function autoAssignTeam(entry) {
+  if (beam.mode !== 'teams' || !beam.teams.dealt || Number.isInteger(entry.team)) return false;
+  const sizes = Array.from({ length: beam.teams.count }, () => 0);
+  for (const other of CLIENTS.values()) {
+    if (Number.isInteger(other.team) && other.team < beam.teams.count) sizes[other.team] += 1;
+  }
+  let best = 0;
+  for (let i = 1; i < sizes.length; i += 1) if (sizes[i] < sizes[best]) best = i;
+  entry.team = best;
+  return true;
+}
+
 // ---------- NDI output ----------
 // NDI needs a native library, so a web page cannot send it alone. The dashboard
 // draws the program feed into a canvas and sends the pixels here over a socket.
@@ -357,6 +577,79 @@ function ndiStatus() {
   };
 }
 
+// ---------- Syphon output (macOS) ----------
+// The dashboard sends the same pictures to this server for NDI and Syphon. The
+// server passes them to a Syphon server named "Lifepoint Beam". Syphon needs the
+// macOS framework from node-syphon.
+const syphon = { available: false, on: false, name: 'Lifepoint Beam', frames: 0, startedAt: 0, lastFrameAt: 0, error: '' };
+
+function loadSyphon() {
+  const a = syphonModule.available();
+  syphon.available = Boolean(a.ok);
+  syphon.error = a.ok ? '' : (a.error || 'Syphon is not available');
+  return syphon.available;
+}
+
+function startSyphon() {
+  if (!loadSyphon()) return { ok: false, error: syphon.error || 'Syphon is not available' };
+  const r = syphonModule.start(syphon.name);
+  if (!r.ok) {
+    syphon.error = r.error || 'Could not start Syphon';
+    return { ok: false, error: syphon.error };
+  }
+  clearTimeout(ndiStopTimer);
+  ndiStopTimer = null;
+  syphon.on = true;
+  syphon.frames = 0;
+  syphon.startedAt = Date.now();
+  syphon.lastFrameAt = Date.now();
+  syphon.error = '';
+  return { ok: true, name: syphon.name };
+}
+
+function stopSyphon() {
+  try {
+    syphonModule.stop();
+  } catch {
+    /* already gone */
+  }
+  syphon.on = false;
+  syphon.frames = 0;
+  syphon.startedAt = 0;
+  syphon.lastFrameAt = 0;
+  return { ok: true };
+}
+
+function syphonStatus() {
+  return {
+    available: syphon.available,
+    on: syphon.on,
+    name: syphon.name,
+    frames: syphon.frames,
+    error: syphon.error,
+  };
+}
+
+// Syphon wants BGRA, top row first. sharp gives us RGBA.
+function rgbaToBgra(rgba) {
+  const out = Buffer.allocUnsafe(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    out[i] = rgba[i + 2];
+    out[i + 1] = rgba[i + 1];
+    out[i + 2] = rgba[i];
+    out[i + 3] = rgba[i + 3];
+  }
+  return out;
+}
+
+function publishSyphon(rgba, width, height) {
+  if (!syphon.on) return;
+  if (syphonModule.publish(rgbaToBgra(rgba), width, height)) {
+    syphon.frames += 1;
+    syphon.lastFrameAt = Date.now();
+  }
+}
+
 const ndiSockets = new Set();
 let ndiStopTimer = null;
 
@@ -385,7 +678,9 @@ function handleNdiSocket(socket) {
     // A reload closes and reopens the socket, so wait a moment before stopping.
     // A real close of the page stops the source.
     ndiStopTimer = setTimeout(() => {
-      if (ndiSockets.size === 0) stopNdi();
+      if (ndiSockets.size !== 0) return;
+      if (ndi.on) stopNdi();
+      if (syphon.on) stopSyphon();
     }, 3000);
   });
 
@@ -405,17 +700,21 @@ function handleNdiSocket(socket) {
       }
       return;
     }
-    if (!ndi.on || ndi.decoding) return;
+    if ((!ndi.on && !syphon.on) || ndi.decoding) return;
     ndi.decoding = true;
     try {
       const { data: pixels, info } = await sharp(data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-      ndi.latest = { width: info.width, height: info.height, data: pixels };
-      ndi.width = info.width;
-      ndi.height = info.height;
-      ndi.bytes += data.length;
-      ndi.lastFrameAt = Date.now();
+      if (ndi.on) {
+        ndi.latest = { width: info.width, height: info.height, data: pixels };
+        ndi.width = info.width;
+        ndi.height = info.height;
+        ndi.bytes += data.length;
+        ndi.lastFrameAt = Date.now();
+      }
+      if (syphon.on) publishSyphon(pixels, info.width, info.height);
     } catch (err) {
       ndi.error = String(err?.message || err);
+      syphon.error = String(err?.message || err);
     } finally {
       ndi.decoding = false;
     }
@@ -656,6 +955,8 @@ async function handle(req, res, scheme) {
       joinUrl: JOIN_URL,
       setupUrl: SETUP_URL,
       settings: { ...settings },
+      mode: beam.mode,
+      teams: { count: beam.teams.count, names: [...beam.teams.names] },
       qualities: QUALITIES,
       locked: Boolean(hostAuth.hash),
       host: isHost(req),
@@ -696,6 +997,7 @@ async function handle(req, res, scheme) {
   const phoneApi =
     route === '/api/report' ||
     route === '/api/signal' ||
+    route === '/api/quiz/answer' ||
     (route === '/api/events' && url.searchParams.get('console') !== '1');
   if (route.startsWith('/api/') && !phoneApi && !isHost(req)) {
     return json(res, 401, { ok: false, error: 'locked' });
@@ -787,6 +1089,9 @@ async function handle(req, res, scheme) {
       CONSOLES.add(res);
       sseOpen(res);
       sseSend(res, 'state', deviceList());
+      sseSend(res, 'mode', { mode: beam.mode });
+      sseSend(res, 'teams', teamsState());
+      sseSend(res, 'quiz', quizConsoleState());
       req.on('close', () => CONSOLES.delete(res));
       return;
     }
@@ -795,26 +1100,30 @@ async function handle(req, res, scheme) {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('missing id');
     }
-    const entry = CLIENTS.get(id) || { id, ua, platform: platformOf(ua), caps: null, res: null, seen: Date.now(), index: 0, name: '', group: null };
+    const entry = CLIENTS.get(id) || newEntry(id, ua);
     entry.ua = ua;
     entry.platform = platformOf(ua);
     entry.res = res;
     entry.seen = Date.now();
     if (!entry.index) entry.index = nextIndex++;
     CLIENTS.set(id, entry);
+    const dealt = autoAssignTeam(entry);
     sseOpen(res);
-    sseSend(res, 'hello', { id, index: entry.index });
+    sseSend(res, 'hello', { id, index: entry.index, name: phoneLabel(entry) });
     sseSend(res, 'command', { action: 'lightMode', mode: settings.lightMode });
     sseSend(res, 'command', { action: 'video', on: settings.video === 'on' });
     sseSend(res, 'command', { action: 'pattern', pattern: settings.pattern, index: patternIndex(entry) });
     sseSend(res, 'command', { action: 'color', color: settings.color });
     sseSend(res, 'command', { action: 'quality', quality: settings.quality });
+    sendModeToPhone(entry);
+    if (dealt) pushTeams();
     queueState();
     req.on('close', () => {
       const current = CLIENTS.get(id);
       if (current && current.res === res) {
         current.res = null;
         queueState();
+        if (beam.mode === 'teams') toConsoles('teams', teamsState());
       }
     });
     return;
@@ -825,13 +1134,14 @@ async function handle(req, res, scheme) {
     const id = String(body.id || '').slice(0, 64);
     if (!id) return json(res, 400, { error: 'missing id' });
     const ua = req.headers['user-agent'] || '';
-    const entry = CLIENTS.get(id) || { id, ua, platform: platformOf(ua), caps: null, res: null, seen: Date.now(), index: 0, name: '', group: null };
+    const entry = CLIENTS.get(id) || newEntry(id, ua);
     entry.ua = ua;
     entry.platform = platformOf(ua);
     if (!entry.index) entry.index = nextIndex++;
     entry.caps = body.caps || null;
     entry.seen = Date.now();
     CLIENTS.set(id, entry);
+    if (autoAssignTeam(entry)) pushTeams();
     queueState();
     return json(res, 200, { ok: true });
   }
@@ -938,6 +1248,18 @@ async function handle(req, res, scheme) {
     return json(res, 200, stopNdi());
   }
 
+  if (route === '/api/syphon') {
+    return json(res, 200, syphonStatus());
+  }
+
+  if (route === '/api/syphon/start' && req.method === 'POST') {
+    return json(res, 200, startSyphon());
+  }
+
+  if (route === '/api/syphon/stop' && req.method === 'POST') {
+    return json(res, 200, stopSyphon());
+  }
+
   if (route === '/api/video' && req.method === 'POST') {
     const body = await readBody(req);
     settings.video = body.video === 'on' ? 'on' : 'off';
@@ -979,12 +1301,18 @@ async function handle(req, res, scheme) {
       else return json(res, 400, { ok: false, error: 'Group must be a number from 0 to 999' });
     }
     let name = entry.name || '';
-    if ('name' in body) name = String(body.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 24);
+    if ('name' in body) {
+      const raw = String(body.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 24);
+      name = raw || newSillyName(entry.id);
+    }
 
     entry.name = name;
     entry.group = group;
     // A new group changes the phone's pattern number at once, even mid-show.
-    if (entry.res) sseSend(entry.res, 'command', { action: 'pattern', pattern: settings.pattern, index: patternIndex(entry) });
+    if (entry.res) {
+      sseSend(entry.res, 'command', { action: 'pattern', pattern: settings.pattern, index: patternIndex(entry) });
+      sseSend(entry.res, 'command', { action: 'name', name: phoneLabel(entry) });
+    }
     queueState();
     return json(res, 200, { ok: true, name, group });
   }
@@ -1000,7 +1328,154 @@ async function handle(req, res, scheme) {
       }
     }
     if (removed) queueState();
+    if (removed && beam.mode === 'teams') pushTeams();
     return json(res, 200, { ok: true, removed });
+  }
+
+  // ---------- app mode, teams and quiz ----------
+
+  if (route === '/api/mode' && req.method === 'POST') {
+    const body = await readBody(req);
+    const mode = MODES.includes(body.mode) ? body.mode : 'show';
+    if (mode !== beam.mode) {
+      if (beam.mode === 'show' && mode !== 'show') {
+        // Leaving the light show: stop any beat show on the phones.
+        for (const entry of CLIENTS.values()) sendToPhone(entry, { action: 'stopBeats' });
+      }
+      if (beam.mode === 'quiz' && mode !== 'quiz' && beam.quiz.active) {
+        beam.quiz.active = false;
+        beam.quiz.phase = 'idle';
+      }
+      beam.mode = mode;
+    }
+    pushModeToConsoles();
+    for (const entry of CLIENTS.values()) sendModeToPhone(entry);
+    return json(res, 200, { ok: true, mode: beam.mode, teams: teamsState(), quiz: quizConsoleState() });
+  }
+
+  if (route === '/api/teams/config' && req.method === 'POST') {
+    const body = await readBody(req);
+    const count = Number(body.count);
+    if (!Number.isInteger(count) || count < 2 || count > MAX_TEAMS) {
+      return json(res, 400, { ok: false, error: `Choose 2 to ${MAX_TEAMS} teams.` });
+    }
+    const rawNames = Array.isArray(body.names) ? body.names : [];
+    beam.teams.count = count;
+    beam.teams.names = Array.from({ length: count }, (_, i) => cleanTeamName(rawNames[i], i));
+    for (const entry of CLIENTS.values()) {
+      if (Number.isInteger(entry.team) && entry.team >= count) entry.team = null;
+    }
+    pushTeams();
+    return json(res, 200, { ok: true, teams: teamsState() });
+  }
+
+  if (route === '/api/teams/shuffle' && req.method === 'POST') {
+    if (beam.mode !== 'teams') return json(res, 409, { ok: false, error: 'Switch to Team picker first.' });
+    shuffleTeams();
+    return json(res, 200, { ok: true, teams: teamsState() });
+  }
+
+  if (route === '/api/quiz' && req.method === 'POST') {
+    const body = await readBody(req);
+    const op = String(body.op || '');
+
+    if (op === 'save') {
+      if (beam.quiz.active) return json(res, 400, { ok: false, error: 'End the quiz before you edit the questions.' });
+      const raw = Array.isArray(body.questions) ? body.questions.slice(0, MAX_QUESTIONS) : [];
+      const questions = [];
+      for (const item of raw) {
+        const text = String(item?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const options = (Array.isArray(item?.options) ? item.options : [])
+          .map((o) => String(o ?? '').replace(/\s+/g, ' ').trim().slice(0, 120))
+          .filter(Boolean)
+          .slice(0, 4);
+        if (!text && !options.some(Boolean)) continue;
+        if (!text) return json(res, 400, { ok: false, error: 'Each question needs question text.' });
+        if (options.length < 2) return json(res, 400, { ok: false, error: 'Each question needs at least two answers.' });
+        let correct = Number(item?.correct);
+        if (!Number.isInteger(correct) || correct < 0 || correct >= options.length) correct = 0;
+        questions.push({ id: `q${beam.quiz.nextId++}`, text, options, correct });
+      }
+      beam.quiz.questions = questions;
+      beam.quiz.answers = {};
+      beam.quiz.active = false;
+      beam.quiz.phase = 'idle';
+      beam.quiz.index = -1;
+      pushQuiz();
+      return json(res, 200, { ok: true, quiz: quizConsoleState() });
+    }
+
+    if (op === 'start') {
+      if (!beam.quiz.questions.length) return json(res, 400, { ok: false, error: 'Add at least one question first.' });
+      beam.quiz.active = true;
+      beam.quiz.index = 0;
+      beam.quiz.phase = 'question';
+      beam.quiz.answers = {};
+      pushQuiz();
+      return json(res, 200, { ok: true, quiz: quizConsoleState() });
+    }
+
+    if (op === 'reveal') {
+      if (!beam.quiz.active) return json(res, 400, { ok: false, error: 'Start the quiz first.' });
+      beam.quiz.phase = 'revealed';
+      pushQuiz();
+      return json(res, 200, { ok: true, quiz: quizConsoleState() });
+    }
+
+    if (op === 'next') {
+      if (!beam.quiz.active) return json(res, 400, { ok: false, error: 'Start the quiz first.' });
+      if (beam.quiz.index + 1 < beam.quiz.questions.length) {
+        beam.quiz.index += 1;
+        beam.quiz.phase = 'question';
+      } else {
+        beam.quiz.phase = 'scores';
+      }
+      pushQuiz();
+      return json(res, 200, { ok: true, quiz: quizConsoleState() });
+    }
+
+    if (op === 'scores') {
+      if (!beam.quiz.active) return json(res, 400, { ok: false, error: 'Start the quiz first.' });
+      beam.quiz.phase = 'scores';
+      pushQuiz();
+      return json(res, 200, { ok: true, quiz: quizConsoleState() });
+    }
+
+    if (op === 'end') {
+      beam.quiz.active = false;
+      beam.quiz.phase = 'idle';
+      beam.quiz.index = -1;
+      pushQuiz();
+      return json(res, 200, { ok: true, quiz: quizConsoleState() });
+    }
+
+    return json(res, 400, { ok: false, error: 'Unknown quiz action.' });
+  }
+
+  if (route === '/api/quiz/answer' && req.method === 'POST') {
+    const body = await readBody(req);
+    const id = String(body.id || '').slice(0, 64);
+    const entry = CLIENTS.get(id);
+    if (!id || !entry) return json(res, 400, { ok: false, error: 'Join the show first.' });
+    if (!beam.quiz.active || beam.quiz.phase !== 'question') {
+      return json(res, 409, { ok: false, error: 'Answers are closed.' });
+    }
+    const q = currentQuestion();
+    if (!q || String(body.questionId || '') !== q.id) {
+      return json(res, 409, { ok: false, error: 'That question is over.' });
+    }
+    const option = Number(body.option);
+    if (!Number.isInteger(option) || option < 0 || option >= q.options.length) {
+      return json(res, 400, { ok: false, error: 'Choose one of the answers.' });
+    }
+    const answers = beam.quiz.answers[q.id] || (beam.quiz.answers[q.id] = {});
+    if (Number.isInteger(answers[id])) {
+      return json(res, 200, { ok: true, option: answers[id], locked: true, already: true });
+    }
+    answers[id] = option;
+    toConsoles('quiz', quizConsoleState());
+    sendToPhone(entry, { action: 'quiz', quiz: phoneQuizState(entry) });
+    return json(res, 200, { ok: true, option, locked: true, already: false });
   }
 
   if (route === '/api/lock' && req.method === 'POST') {
@@ -1071,6 +1546,8 @@ async function handle(req, res, scheme) {
     }
     CLIENTS.clear();
     toConsoles('state', []);
+    if (beam.mode === 'teams') toConsoles('teams', teamsState());
+    if (beam.mode === 'quiz') toConsoles('quiz', quizConsoleState());
     return json(res, 200, { ok: true });
   }
 
@@ -1290,7 +1767,14 @@ for (const server of [httpServer, httpsServer]) {
   });
 }
 
-// Look for the NDI library now, so the dashboard can say if it is missing.
+// Look for the NDI and Syphon libraries now, so the dashboard can say if they are missing.
 loadNdi().then((grandi) => {
-  console.log(grandi ? '  NDI is ready.\n' : `  NDI is not available: ${ndi.error}\n`);
+  console.log(grandi ? '  NDI is ready.' : `  NDI is not available: ${ndi.error}`);
 });
+loadSyphon();
+console.log(syphon.available ? '  Syphon is ready.\n' : `  Syphon is not available: ${syphon.error}\n`);
+
+// A Syphon server stops when no new pictures arrive for 5 seconds, like NDI.
+setInterval(() => {
+  if (syphon.on && syphon.lastFrameAt && Date.now() - syphon.lastFrameAt > 5000) stopSyphon();
+}, 1000).unref();

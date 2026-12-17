@@ -830,7 +830,7 @@ async function checkDomainSettings() {
     restartCalls += 1;
     return { ok: true };
   });
-  ipcMain.handle('updater:version', () => '0.3.5');
+  ipcMain.handle('updater:version', () => '0.4.0');
   ipcMain.handle('updater:status', () => null);
 
   try {
@@ -1257,7 +1257,7 @@ async function checkUpdaterModule() {
   autoUpdater.checkForUpdates = () => { checks += 1; return Promise.resolve(); };
   autoUpdater.quitAndInstall = () => { installs += 1; };
   setupUpdater({
-    app: { isPackaged: true, getVersion: () => '0.3.5' },
+    app: { isPackaged: true, getVersion: () => '0.4.0' },
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
     autoUpdater,
     sendStatus: (status) => statuses.push(status),
@@ -1278,22 +1278,22 @@ async function checkUpdaterModule() {
   if (scheduled[0]) scheduled[0].fn();
   if (repeated[0]) repeated[0].fn();
   autoUpdater.emit('checking-for-update');
-  autoUpdater.emit('update-available', { version: '0.4.0' });
+  autoUpdater.emit('update-available', { version: '0.4.1' });
   autoUpdater.emit('download-progress', { percent: 42.6 });
   autoUpdater.emit('update-not-available');
-  autoUpdater.emit('update-downloaded', { version: '0.4.0' });
+  autoUpdater.emit('update-downloaded', { version: '0.4.1' });
   autoUpdater.emit('error', new Error('offline'));
   const wantStatuses = [
     { state: 'checking' },
-    { state: 'downloading', version: '0.4.0' },
+    { state: 'downloading', version: '0.4.1' },
     { state: 'downloading', percent: 43 },
     { state: 'current' },
-    { state: 'ready', version: '0.4.0' },
+    { state: 'ready', version: '0.4.1' },
     { state: 'error', message: 'offline' },
   ];
   const cachedStatus = handlers.get('updater:status')();
   const wiringOk = autoUpdater.autoInstallOnAppQuit === true &&
-    version === '0.3.5' && initialStatus === null &&
+    version === '0.4.0' && initialStatus === null &&
     JSON.stringify(cachedStatus) === JSON.stringify(wantStatuses[wantStatuses.length - 1]) &&
     checkResult?.ok === true && installResult?.ok === true &&
     deniedCheck?.ok === false && deniedCheck?.error === 'Not allowed' &&
@@ -1313,7 +1313,7 @@ async function checkUpdaterModule() {
   devUpdater.checkForUpdates = () => { devChecks += 1; return Promise.resolve(); };
   devUpdater.quitAndInstall = () => {};
   setupUpdater({
-    app: { isPackaged: false, getVersion: () => '0.3.5' },
+    app: { isPackaged: false, getVersion: () => '0.4.0' },
     ipcMain: { handle: (name, fn) => devHandlers.set(name, fn) },
     autoUpdater: devUpdater,
     sendStatus: (status) => devStatuses.push(status),
@@ -1357,7 +1357,7 @@ async function checkUpdaterSettings() {
   let installCalls = 0;
   let sender = null;
   let currentStatus = null;
-  ipcMain.handle('updater:version', () => '0.3.5');
+  ipcMain.handle('updater:version', () => '0.4.0');
   ipcMain.handle('updater:status', () => currentStatus);
   ipcMain.handle('updater:check', (event) => {
     checkCalls += 1;
@@ -1384,7 +1384,7 @@ async function checkUpdaterSettings() {
       const status = document.getElementById('update-status');
       const btn = document.getElementById('update-button');
       const row = document.getElementById('update-row');
-      return dlg.open && status.textContent === 'Version 0.3.5' ? {
+      return dlg.open && status.textContent === 'Version 0.4.0' ? {
         status: status.textContent,
         button: btn.textContent,
         buttonHidden: btn.hidden || row.hidden,
@@ -1399,21 +1399,21 @@ async function checkUpdaterSettings() {
     );
     await page(appWin, `document.getElementById('update-button').click(); true`);
     const checked = await waitFor(() => checkCalls === 1, 2000);
-    const checkingView = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Checking for updates…'`), 2000);
-    sendStatus({ state: 'downloading', version: '0.3.6' });
-    const downloading = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Downloading update…'`), 2000);
+    const checkingView = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.4.0 — Checking for updates…'`), 2000);
+    sendStatus({ state: 'downloading', version: '0.4.1' });
+    const downloading = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.4.0 — Downloading update…'`), 2000);
     sendStatus({ state: 'downloading', percent: 42 });
-    const progress = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Downloading update 42%'`), 2000);
+    const progress = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.4.0 — Downloading update 42%'`), 2000);
     sendStatus({ state: 'current' });
-    const current = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Up to date'`), 2000);
+    const current = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.4.0 — Up to date'`), 2000);
     sendStatus({ state: 'error', message: 'offline' });
-    const failed = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.3.5 — Update check failed'`), 2000);
-    sendStatus({ state: 'ready', version: '0.3.6' });
+    const failed = await waitFor(() => page(appWin, `document.getElementById('update-status').textContent === 'Version 0.4.0 — Update check failed'`), 2000);
+    sendStatus({ state: 'ready', version: '0.4.1' });
     const readyView = await waitFor(() => page(appWin, `(() => {
       const status = document.getElementById('update-status').textContent;
       const btn = document.getElementById('update-button');
       const toast = document.getElementById('settings-status');
-      return status === 'Version 0.3.5 — Update 0.3.6 ready' && btn.textContent === 'Restart to update' ? {
+      return status === 'Version 0.4.0 — Update 0.4.1 ready' && btn.textContent === 'Restart to update' ? {
         status, button: btn.textContent,
         toast: !toast.hidden ? toast.textContent : '',
       } : false;
@@ -1425,7 +1425,7 @@ async function checkUpdaterSettings() {
       const dlg = document.getElementById('settings-dialog');
       const status = document.getElementById('update-status').textContent;
       const btn = document.getElementById('update-button');
-      return dlg.open && status === 'Version 0.3.5 — Update 0.3.6 ready' && btn.textContent === 'Restart to update' ? {
+      return dlg.open && status === 'Version 0.4.0 — Update 0.4.1 ready' && btn.textContent === 'Restart to update' ? {
         status, button: btn.textContent,
       } : false;
     })()`), 4000);
@@ -1830,7 +1830,7 @@ async function run() {
     nextSteps['camera-light']?.includes('Add phones') &&
       nextSteps.clock?.includes('Add phones') &&
       nextSteps.video?.includes('Light + video') &&
-      nextSteps.output?.includes('Open output window') &&
+      nextSteps.output?.includes('Add output') &&
       nextSteps.qr?.includes('Corner') && nextSteps.qr?.includes('Full screen') &&
       nextSteps.ndi?.includes('NDI'),
     JSON.stringify(nextSteps),
@@ -1849,7 +1849,7 @@ async function run() {
   const qrNoDisplay = noDisplayCheck?.rows.find((r) => r.id === 'qr');
   check(
     'Show check fails Join QR when no output or NDI can show it',
-    qrNoDisplay?.status === 'fail' && qrNoDisplay.detail.includes('no output window or NDI feed can show it') && qrNoDisplay.next.includes('Open output window'),
+    qrNoDisplay?.status === 'fail' && qrNoDisplay.detail.includes('no output window or NDI feed can show it') && qrNoDisplay.next.includes('Add an output'),
     qrNoDisplay ? `${qrNoDisplay.detail} | ${qrNoDisplay.next}` : 'no row',
   );
   await page(dash, `document.querySelector('#qr-mode button[data-qr="off"]').click()`);
@@ -2427,7 +2427,17 @@ async function run() {
   }, 6000);
   check('output window shows live video for Show check', Boolean(checkOutWin) && Boolean(checkOutLive));
 
-  await page(dash, `document.getElementById('ndi-toggle').click()`);
+  const outputKinds = await page(dash, `[...document.querySelectorAll('#output-kind option')].map((o) => o.value)`);
+  check(
+    'output choice offers Screen window, NDI and Syphon',
+    JSON.stringify(outputKinds) === JSON.stringify(['window', 'ndi', 'syphon']),
+    JSON.stringify(outputKinds),
+  );
+  await page(dash, `(() => {
+    document.getElementById('output-kind').value = 'ndi';
+    document.getElementById('new-output').click();
+    return true;
+  })()`);
   const ndiUp = await waitFor(async () => {
     const s = (await api('/api/ndi')).data;
     return s?.on && s.frames > 0 ? s : false;

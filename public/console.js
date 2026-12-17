@@ -13,6 +13,7 @@ const state = {
   program: null, // the phone that is on the output
   outputs: [], // open output windows
   ndi: null, // last NDI status from the server
+  syphon: null, // last Syphon status from the server
   qrMode: 'off', // join code on the output: off, corner or full
   qrCorner: QR_DEFAULTS.corner, // corner QR place: br, bl, tr or tl
   qrSize: QR_DEFAULTS.size, // corner QR size: small, medium or large
@@ -26,6 +27,9 @@ const state = {
   fill: false, // stretch the program picture to fill the screen
   flashLength: 0.25, // flash length as a share of the beat, or 'fixed'
   flashes: 1, // flashes per beat
+  appMode: 'show', // show, teams or quiz
+  teams: { count: 4, names: ['Team 1', 'Team 2', 'Team 3', 'Team 4'], dealt: false, teams: [] },
+  quiz: null, // last quiz state from the server
 };
 
 const grid = document.getElementById('grid');
@@ -83,10 +87,11 @@ function showLock(message = '') {
     showTimer = 0;
     setBeatStatus('stopped');
   }
-  // Stop sending pictures to the local NDI source while this page is locked.
+  // Stop sending pictures to the NDI and Syphon outputs while this page is locked.
   if (ndiWs) stopNdiPump();
   ndiOn = false;
-  renderNdi();
+  syphonOn = false;
+  renderOutputs();
   appEl.hidden = true;
   lockEl.hidden = false;
   lockError.hidden = !message;
@@ -271,7 +276,7 @@ function renderHealth() {
     else if (m.seen && Date.now() - m.seen > 40000) groups.stale.push(name);
     if (m.caps?.synced === false) groups.unsynced.push(name);
     else if (m.caps?.synced && (m.caps.rtt || 0) / 2 > 40) groups.weak.push(name);
-    if (state.mode !== 'screen' && (m.caps?.torch === 'fallback' || m.caps?.torch === 'none')) groups.screen.push(name);
+    if (state.appMode === 'show' && state.mode !== 'screen' && (m.caps?.torch === 'fallback' || m.caps?.torch === 'none')) groups.screen.push(name);
   }
 
   const items = [];
@@ -1116,18 +1121,55 @@ function setProgram(id) {
   pushAll();
 }
 
+const outputKindEl = document.getElementById('output-kind');
+let ndiOn = false;
+let syphonOn = false;
+let outputsSig = '';
+
 function renderOutputs() {
+  const ndi = state.ndi || {};
+  const syphon = state.syphon || {};
+  const sig = JSON.stringify([
+    state.outputs.map((rec) => [rec.n, Boolean(rec.live), rec.win.closed]),
+    ndiOn || ndi.on ? [true, Boolean(ndi.on), ndi.width || 0, ndi.height || 0, Math.round(ndi.rate || 0)] : false,
+    syphonOn || syphon.on ? [true, Boolean(syphon.on), syphon.frames || 0] : false,
+  ]);
+  if (sig === outputsSig) return;
+  outputsSig = sig;
   outputsEl.innerHTML = '';
   for (const rec of state.outputs) {
     const row = document.createElement('div');
     row.className = 'output-row';
-    row.innerHTML = `<span class="out-name"><span class="dot${rec.live ? ' ok' : ''}"></span>Output ${rec.n}</span><button class="small">Show</button>`;
-    row.querySelector('button').onclick = () => rec.win.focus();
+    row.innerHTML = `<span class="out-name"><span class="dot${rec.live ? ' ok' : ''}"></span>Output ${rec.n}</span><span class="out-actions"><button class="small out-show">Show</button><button class="small out-stop">Close</button></span>`;
+    row.querySelector('.out-show').onclick = () => rec.win.focus();
+    row.querySelector('.out-stop').onclick = () => {
+      try {
+        rec.win.close();
+      } catch {
+        /* already gone */
+      }
+    };
+    outputsEl.append(row);
+  }
+  if (ndiOn || ndi.on) {
+    const row = document.createElement('div');
+    row.className = 'output-row';
+    const detail = ndi.on && ndi.width ? `${ndi.width}x${ndi.height}` : 'starting';
+    row.innerHTML = `<span class="out-name"><span class="dot${ndi.on ? ' ok' : ''}"></span>NDI · ${detail}</span><button class="small" id="ndi-toggle">Stop</button>`;
+    row.querySelector('button').onclick = () => stopNdiOutput();
+    outputsEl.append(row);
+  }
+  if (syphonOn || syphon.on) {
+    const row = document.createElement('div');
+    row.className = 'output-row';
+    const detail = syphon.on && syphon.frames ? `${syphon.frames} frames` : 'starting';
+    row.innerHTML = `<span class="out-name"><span class="dot${syphon.on ? ' ok' : ''}"></span>Syphon · ${detail}</span><button class="small" id="syphon-toggle">Stop</button>`;
+    row.querySelector('button').onclick = () => stopSyphonOutput();
     outputsEl.append(row);
   }
 }
 
-document.getElementById('new-output').onclick = () => {
+function openOutputWindow() {
   const n = state.outputs.reduce((max, o) => Math.max(max, o.n), 0) + 1;
   const win = window.open('/out?n=' + n, 'beam-out-' + n, 'width=1280,height=720');
   if (!win) {
@@ -1135,8 +1177,22 @@ document.getElementById('new-output').onclick = () => {
     return;
   }
   state.outputs.push({ n, win });
+  outputsSig = '';
   renderOutputs();
   setTimeout(() => pushOne({ n, win }), 600);
+}
+
+document.getElementById('new-output').onclick = () => {
+  const kind = outputKindEl.value;
+  if (kind === 'ndi') {
+    startNdiOutput();
+    return;
+  }
+  if (kind === 'syphon') {
+    startSyphonOutput();
+    return;
+  }
+  openOutputWindow();
 };
 
 document.getElementById('clear-program').onclick = () => setProgram(null);
@@ -1269,6 +1325,7 @@ window.addEventListener('message', (event) => {
   if (data.type === 'out-ready') {
     pushOne(rec);
     sendQrToOutputs();
+    pushStageToOutputs();
   }
   if (data.type === 'out-status') {
     if (data.qrMode) rec.qrMode = data.qrMode;
@@ -1294,6 +1351,19 @@ setInterval(() => {
 const NDI_W = 1280;
 const NDI_H = 720;
 const NDI_FPS = 25;
+const NDI_SIZES = {
+  '720': { w: 1280, h: 720 },
+  '1080': { w: 1920, h: 1080 },
+  '4k': { w: 3840, h: 2160 },
+};
+const NDI_SIZE_KEY = 'beam-ndi-size';
+let ndiSize = '720';
+try {
+  const saved = localStorage.getItem(NDI_SIZE_KEY);
+  if (NDI_SIZES[saved]) ndiSize = saved;
+} catch {
+  /* no storage */
+}
 
 let ndiWs = null;
 let ndiTimer = 0; // fallback when a Worker cannot start
@@ -1301,7 +1371,6 @@ let ndiWorker = null;
 let ndiWorkerUrl = '';
 let ndiCanvas = null;
 let ndiCtx = null;
-let ndiOn = false;
 let ndiBusy = false;
 let qrImage = null;
 
@@ -1340,11 +1409,31 @@ function stopNdiTicker() {
   ndiTimer = 0;
 }
 
+function applyNdiCanvasSize() {
+  if (!ndiCanvas) return;
+  const size = NDI_SIZES[ndiSize] || NDI_SIZES['720'];
+  if (ndiCanvas.width !== size.w) ndiCanvas.width = size.w;
+  if (ndiCanvas.height !== size.h) ndiCanvas.height = size.h;
+}
+
+const ndiSizeEl = document.getElementById('ndi-size');
+if (ndiSizeEl) {
+  ndiSizeEl.value = ndiSize;
+  ndiSizeEl.onchange = () => {
+    ndiSize = NDI_SIZES[ndiSizeEl.value] ? ndiSizeEl.value : '720';
+    try {
+      localStorage.setItem(NDI_SIZE_KEY, ndiSize);
+    } catch {
+      /* no storage */
+    }
+    applyNdiCanvasSize();
+  };
+}
+
 function startNdiPump() {
   if (ndiWs) return;
   ndiCanvas = document.createElement('canvas');
-  ndiCanvas.width = NDI_W;
-  ndiCanvas.height = NDI_H;
+  applyNdiCanvasSize();
   ndiCtx = ndiCanvas.getContext('2d', { willReadFrequently: true });
 
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -1354,9 +1443,11 @@ function startNdiPump() {
     ndiWs.send(JSON.stringify({ type: 'format', fps: NDI_FPS }));
   };
   ndiWs.onclose = () => {
+    const wasOn = ndiOn || syphonOn;
     stopNdiPump();
     ndiOn = false;
-    renderNdi();
+    syphonOn = false;
+    if (wasOn) renderOutputs();
   };
   startNdiTicker();
 }
@@ -1444,11 +1535,207 @@ function drawNdiQrCorner() {
   }
 }
 
+// ---------- stage on the main output (NDI and Syphon) ----------
+// The output windows already draw the team board and quiz screen. Draw the same
+// screen on the 1280x720 canvas that feeds NDI and Syphon.
+
+const NDI_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+const NDI_LETTERS = ['A', 'B', 'C', 'D'];
+
+function ndiPanel(x, y, w, h, r, fill, stroke = '', lineWidth = 3) {
+  ndiCtx.beginPath();
+  ndiCtx.roundRect(x, y, w, h, r);
+  ndiCtx.fillStyle = fill;
+  ndiCtx.fill();
+  if (stroke) {
+    ndiCtx.lineWidth = lineWidth;
+    ndiCtx.strokeStyle = stroke;
+    ndiCtx.stroke();
+  }
+}
+
+// One line, scaled down to fit the width. Long text ends with an ellipsis.
+function ndiText(text, x, y, maxWidth, fontPx, weight, color, align = 'left') {
+  let px = fontPx;
+  let shown = String(text ?? '');
+  ndiCtx.font = `${weight} ${px}px ${NDI_FONT}`;
+  while (px > 10 && ndiCtx.measureText(shown).width > maxWidth) {
+    px -= 1;
+    ndiCtx.font = `${weight} ${px}px ${NDI_FONT}`;
+  }
+  if (ndiCtx.measureText(shown).width > maxWidth) {
+    while (shown.length > 1 && ndiCtx.measureText(shown + '…').width > maxWidth) shown = shown.slice(0, -1);
+    shown += '…';
+  }
+  ndiCtx.fillStyle = color;
+  ndiCtx.textAlign = align;
+  ndiCtx.textBaseline = 'middle';
+  ndiCtx.fillText(shown, x, y);
+  ndiCtx.textBaseline = 'alphabetic';
+}
+
+// Word-wrapped text, up to maxLines lines. A line that is still too wide shrinks.
+function ndiWrap(text, x, y, maxWidth, fontPx, weight, color, align, maxLines, lineHeight) {
+  const words = String(text ?? '').split(/\s+/).filter(Boolean);
+  const lines = [];
+  let line = '';
+  ndiCtx.font = `${weight} ${fontPx}px ${NDI_FONT}`;
+  for (const word of words) {
+    const next = line ? `${line} ${word}` : word;
+    if (!line || ndiCtx.measureText(next).width <= maxWidth) line = next;
+    else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  const shown = lines.slice(0, maxLines);
+  if (lines.length > maxLines && shown.length) {
+    let last = shown[shown.length - 1];
+    while (last.length > 1 && ndiCtx.measureText(last + '…').width > maxWidth) last = last.slice(0, -1);
+    shown[shown.length - 1] = last + '…';
+  }
+  shown.forEach((row, i) => {
+    let px = fontPx;
+    ndiCtx.font = `${weight} ${px}px ${NDI_FONT}`;
+    while (px > 10 && ndiCtx.measureText(row).width > maxWidth) {
+      px -= 1;
+      ndiCtx.font = `${weight} ${px}px ${NDI_FONT}`;
+    }
+    ndiCtx.fillStyle = color;
+    ndiCtx.textAlign = align;
+    ndiCtx.textBaseline = 'middle';
+    ndiCtx.fillText(row, x, y + i * lineHeight);
+  });
+  ndiCtx.textBaseline = 'alphabetic';
+  return shown.length;
+}
+
+function drawNdiTeams() {
+  ndiText('Team picker', NDI_W / 2, 58, NDI_W - 120, 54, 800, '#fff', 'center');
+  const teams = state.teams?.teams || [];
+  if (!teams.length || !state.teams?.dealt) {
+    ndiText('Waiting for the host to pick teams.', NDI_W / 2, NDI_H / 2, NDI_W - 160, 32, 400, '#9fb0c2', 'center');
+    return;
+  }
+  const cols = Math.min(4, Math.ceil(Math.sqrt(teams.length)));
+  const rows = Math.ceil(teams.length / cols);
+  const gap = 20;
+  const left = 60;
+  const right = NDI_W - 60;
+  const top = 116;
+  const bottom = NDI_H - 48;
+  const cardW = (right - left - gap * (cols - 1)) / cols;
+  const cardH = (bottom - top - gap * (rows - 1)) / rows;
+  const pad = 24;
+  teams.forEach((team, i) => {
+    const x = left + (i % cols) * (cardW + gap);
+    const y = top + Math.floor(i / cols) * (cardH + gap);
+    ndiPanel(x, y, cardW, cardH, 18, 'rgba(255,255,255,0.06)', 'rgba(255,255,255,0.14)', 2);
+    ndiCtx.fillStyle = team.color || '#5aa9ff';
+    ndiCtx.beginPath();
+    ndiCtx.roundRect(x, y, 12, cardH, [18, 0, 0, 18]);
+    ndiCtx.fill();
+    const innerX = x + pad + 8;
+    const innerW = cardW - pad * 2 - 8;
+    ndiText(`#${team.number}`, innerX, y + 36, innerW, 34, 800, team.color || '#5aa9ff');
+    ndiText(team.name, innerX, y + 76, innerW, 26, 700, '#fff');
+    const members = (team.members || []).map((m) => m.name).join(', ');
+    const lineH = 22;
+    const maxLines = Math.max(1, Math.floor((cardH - 112) / lineH));
+    ndiWrap(members || 'No phones yet', innerX, y + 108, innerW, 17, 400, '#b9c6d4', 'left', maxLines, lineH);
+  });
+}
+
+function drawNdiQuiz() {
+  const q = state.quiz;
+  if (!q || !q.active || q.phase === 'idle') {
+    ndiText('Quiz', NDI_W / 2, 300, NDI_W - 160, 56, 800, '#fff', 'center');
+    ndiText('Get ready. The first question comes next.', NDI_W / 2, 368, NDI_W - 200, 30, 400, '#9fb0c2', 'center');
+    return;
+  }
+  if (q.phase === 'scores') {
+    ndiText('Scoreboard', NDI_W / 2, 58, NDI_W - 120, 52, 800, '#fff', 'center');
+    const scores = q.scores || [];
+    if (!scores.length) {
+      ndiText('No scores yet.', NDI_W / 2, NDI_H / 2, NDI_W - 160, 32, 400, '#9fb0c2', 'center');
+      return;
+    }
+    const boardX = 180;
+    const boardW = NDI_W - boardX * 2;
+    const top = 116;
+    const bottom = NDI_H - 44;
+    const gap = 10;
+    const rowH = Math.max(20, Math.min(62, (bottom - top - gap * (scores.length - 1)) / scores.length));
+    const show = Math.min(scores.length, Math.max(1, Math.floor((bottom - top + gap) / (rowH + gap))));
+    for (let i = 0; i < show; i += 1) {
+      const row = scores[i];
+      const y = top + i * (rowH + gap);
+      ndiPanel(boardX, y, boardW, rowH, 14, 'rgba(255,255,255,0.07)');
+      const cy = y + rowH / 2;
+      const rankColor = i < 3 ? '#f5c451' : '#8fa2b6';
+      ndiText(String(i + 1), boardX + 42, cy, 40, Math.min(28, rowH * 0.48), 800, rankColor, 'center');
+      ndiText(row.name, boardX + 88, cy, boardW - 230, Math.min(30, rowH * 0.5), 600, '#fff');
+      ndiText(String(row.score), boardX + boardW - 32, cy, 80, Math.min(36, rowH * 0.58), 800, '#fff', 'right');
+    }
+    return;
+  }
+  const question = q.question;
+  if (!question) return;
+  ndiText(`Question ${q.index + 1} of ${q.total}`, NDI_W / 2, 48, NDI_W - 160, 28, 400, '#9fb0c2', 'center');
+  ndiWrap(question.text, NDI_W / 2, 116, NDI_W - 200, 44, 800, '#fff', 'center', 3, 52);
+  const revealed = q.phase === 'revealed';
+  const options = question.options || [];
+  const rows = Math.max(1, Math.ceil(options.length / 2));
+  const gap = 20;
+  const left = 100;
+  const right = NDI_W - 100;
+  const top = rows > 2 ? 330 : 340;
+  const bottom = NDI_H - 56;
+  const boxW = (right - left - gap) / 2;
+  const boxH = (bottom - top - gap * (rows - 1)) / rows;
+  options.forEach((text, i) => {
+    const x = left + (i % 2) * (boxW + gap);
+    const y = top + Math.floor(i / 2) * (boxH + gap);
+    const correct = revealed && question.correct === i;
+    ndiPanel(
+      x, y, boxW, boxH, 16,
+      correct ? 'rgba(56,211,159,0.2)' : 'rgba(255,255,255,0.07)',
+      correct ? '#38d39f' : 'rgba(255,255,255,0.16)',
+      4,
+    );
+    const cy = y + boxH / 2;
+    const r = Math.min(26, boxH * 0.32);
+    ndiCtx.beginPath();
+    ndiCtx.arc(x + 34 + r, cy, r, 0, Math.PI * 2);
+    ndiCtx.fillStyle = correct ? '#38d39f' : 'rgba(255,255,255,0.12)';
+    ndiCtx.fill();
+    ndiText(NDI_LETTERS[i] || String(i + 1), x + 34 + r, cy, r * 2, Math.max(14, r * 0.95), 800, correct ? '#04121f' : '#fff', 'center');
+    const countW = revealed ? 150 : 0;
+    const textX = x + 34 + r * 2 + 22;
+    ndiText(text, textX, cy, boxW - (textX - x) - 20 - countW, Math.min(28, boxH * 0.34), 600, '#fff');
+    if (revealed) ndiText(`${q.counts?.[i] || 0} answered`, x + boxW - 20, cy, 130, 19, 400, '#9fb0c2', 'right');
+  });
+}
+
+function drawNdiStage() {
+  const g = ndiCtx.createRadialGradient(NDI_W / 2, 0, 0, NDI_W / 2, 0, NDI_H * 1.1);
+  g.addColorStop(0, '#162230');
+  g.addColorStop(0.75, '#05080b');
+  ndiCtx.fillStyle = g;
+  ndiCtx.fillRect(0, 0, NDI_W, NDI_H);
+  if (state.appMode === 'teams') drawNdiTeams();
+  else drawNdiQuiz();
+}
+
 function pumpNdiFrame() {
   if (!ndiWs || ndiWs.readyState !== WebSocket.OPEN || ndiBusy) return;
   const rec = state.program ? state.devices.get(state.program) : null;
   const video = rec?.video;
   const qrReady = Boolean(qrImage && qrImage.complete && qrImage.naturalWidth);
+  // Draw in a fixed 1280x720 layout, scaled to the chosen NDI output size.
+  const out = NDI_SIZES[ndiSize] || NDI_SIZES['720'];
+  ndiCtx.setTransform(out.w / NDI_W, 0, 0, out.h / NDI_H, 0, 0);
 
   ndiCtx.fillStyle = '#000';
   ndiCtx.fillRect(0, 0, NDI_W, NDI_H);
@@ -1456,7 +1743,9 @@ function pumpNdiFrame() {
   if (state.qrMode === 'full' && qrReady) {
     drawNdiQrFull();
   } else {
-    if (video && video.videoWidth) {
+    if (state.appMode !== 'show') {
+      drawNdiStage();
+    } else if (video && video.videoWidth) {
       // Fill crops the sides; fit keeps the whole picture with black bars.
       const scale = (state.fill ? Math.max : Math.min)(NDI_W / video.videoWidth, NDI_H / video.videoHeight);
       const w = video.videoWidth * scale;
@@ -1493,30 +1782,17 @@ function stopNdiPump() {
   }
 }
 
-function renderNdi(status) {
-  if (status) state.ndi = status;
-  const s = state.ndi || {};
-  const dot = document.getElementById('ndi-dot');
-  const label = document.getElementById('ndi-state');
-  const btn = document.getElementById('ndi-toggle');
-
-  if (s.on) {
-    dot.className = 'dot ok';
-    label.textContent = `NDI ${s.width}x${s.height} · ${(s.rate || 0).toFixed(1)} MB/s`;
-    btn.textContent = 'Stop';
-  } else {
-    dot.className = 'dot';
-    label.textContent = s.available === false ? 'NDI not available' : 'NDI off';
-    btn.textContent = 'Start';
-  }
+function ensurePump() {
+  if ((ndiOn || syphonOn) && !ndiWs) startNdiPump();
 }
 
-document.getElementById('ndi-toggle').onclick = async () => {
+function stopPumpIfIdle() {
+  if (!ndiOn && !syphonOn && ndiWs) stopNdiPump();
+}
+
+async function startNdiOutput() {
   if (ndiOn) {
-    stopNdiPump();
-    ndiOn = false;
-    await post('/api/ndi/stop', {});
-    renderNdi();
+    toast('NDI is already an output');
     return;
   }
   const out = await post('/api/ndi/start', {});
@@ -1525,28 +1801,100 @@ document.getElementById('ndi-toggle').onclick = async () => {
     return;
   }
   ndiOn = true;
-  startNdiPump();
+  state.ndi = { ...(state.ndi || {}), on: true, name: out.name };
+  ensurePump();
+  renderOutputs();
   toast('NDI source: ' + out.name);
-  renderNdi();
-};
+}
 
-setInterval(async () => {
-  if (appEl.hidden) return;
+async function stopNdiOutput() {
+  ndiOn = false;
+  await post('/api/ndi/stop', {});
+  state.ndi = { ...(state.ndi || {}), on: false };
+  stopPumpIfIdle();
+  renderOutputs();
+  toast('NDI output stopped');
+}
+
+async function startSyphonOutput() {
+  if (syphonOn) {
+    toast('Syphon is already an output');
+    return;
+  }
+  const out = await post('/api/syphon/start', {});
+  if (!out.ok) {
+    toast(out.error || 'Syphon failed to start');
+    return;
+  }
+  syphonOn = true;
+  state.syphon = { ...(state.syphon || {}), on: true, name: out.name };
+  ensurePump();
+  renderOutputs();
+  toast('Syphon server: ' + out.name);
+}
+
+async function stopSyphonOutput() {
+  syphonOn = false;
+  await post('/api/syphon/stop', {});
+  state.syphon = { ...(state.syphon || {}), on: false };
+  stopPumpIfIdle();
+  renderOutputs();
+  toast('Syphon output stopped');
+}
+
+function renderOutputKinds() {
+  const list = [
+    ['ndi', state.ndi, 'NDI'],
+    ['syphon', state.syphon, 'Syphon'],
+  ];
+  for (const [kind, status, label] of list) {
+    const opt = document.querySelector(`#output-kind option[value="${kind}"]`);
+    if (!opt || !status) continue;
+    const ok = status.available !== false;
+    opt.disabled = !ok;
+    opt.textContent = ok ? label : `${label} (not available)`;
+    if (!ok && outputKindEl.value === kind) outputKindEl.value = 'window';
+  }
+}
+
+async function pollOutputStatus() {
   try {
-    const status = await (await fetch('/api/ndi')).json();
-    renderNdi(status);
-    // After a reload the server may still have the source on. Feed it again,
+    const [ndiStatus, syphonStatus] = await Promise.all([
+      fetch('/api/ndi', { cache: 'no-store' }).then((r) => r.json()),
+      fetch('/api/syphon', { cache: 'no-store' }).then((r) => r.json()),
+    ]);
+    state.ndi = ndiStatus;
+    state.syphon = syphonStatus;
+    let changed = false;
+    // After a reload the server may still have an output on. Feed it again,
     // otherwise it would stop itself after a few seconds without pictures.
-    if (status.on && !ndiOn) {
+    if (ndiStatus.on && !ndiOn) {
       ndiOn = true;
-      startNdiPump();
-    } else if (!status.on && ndiOn) {
+      changed = true;
+    } else if (!ndiStatus.on && ndiOn) {
       ndiOn = false;
-      stopNdiPump();
+      changed = true;
     }
+    if (syphonStatus.on && !syphonOn) {
+      syphonOn = true;
+      changed = true;
+    } else if (!syphonStatus.on && syphonOn) {
+      syphonOn = false;
+      changed = true;
+    }
+    if (ndiOn || syphonOn) ensurePump();
+    else stopPumpIfIdle();
+    renderOutputKinds();
+    if (changed) outputsSig = '';
+    renderOutputs();
   } catch {
     /* server is restarting */
   }
+}
+
+setInterval(() => {
+  if (appEl.hidden) return;
+  pollOutputStatus();
 }, 2000);
 
 // ---------- show check ----------
@@ -1769,7 +2117,7 @@ function checkOutput() {
   if (!open.length) {
     return checkFail(
       'No output window is open.',
-      'Click a phone tile, press Open output window, then click the window for full screen.',
+      'Click a phone tile, choose Screen window under New output, then press Add output, then click the window for full screen.',
     );
   }
   const live = open.filter(outputIsLive);
@@ -1835,12 +2183,12 @@ async function checkJoinQr() {
     if (open.length) {
       return checkFail(
         'Join QR is on, but the open output window does not show it yet.',
-        'Open or focus the output window, wait a second, then press Check again. For NDI, press Start next to NDI.',
+        'Open or focus the output window, wait a second, then press Check again. For NDI or Syphon, add that output first.',
       );
     }
     return checkFail(
       'Join QR is on, but no output window or NDI feed can show it.',
-      'Press Open output window or start NDI, then press Check again.',
+      'Add an output with Screen window, NDI or Syphon under New output, then press Check again.',
     );
   }
   const places = [];
@@ -1865,7 +2213,7 @@ async function checkNdi() {
   if (!first.on) {
     return checkFail(
       'NDI is off.',
-      'Press Start next to NDI. Skip this check if you do not use NDI.',
+      'Choose NDI under New output and press Add output. Skip this check if you do not use NDI.',
     );
   }
   await new Promise((resolve) => setTimeout(resolve, 700));
@@ -1876,7 +2224,7 @@ async function checkNdi() {
     return checkFail('NDI stopped answering while checking.', 'Keep the Lifepoint Beam window open and press Check again.');
   }
   if (!second?.on) {
-    return checkFail('NDI stopped while checking.', 'Keep the Lifepoint Beam window open, press Start next to NDI again, then press Check again.');
+    return checkFail('NDI stopped while checking.', 'Keep the Lifepoint Beam window open, add the NDI output again, then press Check again.');
   }
   const gained = (second.frames || 0) - (first.frames || 0);
   if (gained < 1) {
@@ -2354,6 +2702,465 @@ removePinBtn.onclick = async () => {
   toast('Host PIN removed');
 };
 
+// ---------- modes: light show, team picker, quiz ----------
+
+const appModeButtons = [...document.querySelectorAll('#app-mode button')];
+const modeHintEl = document.getElementById('mode-hint');
+const MODE_HINTS = {
+  show: 'Phones blink on the beat and send the camera feed.',
+  teams: 'Phones show the team they get. Team sizes stay even.',
+  quiz: 'Questions show on the phones and the output. Each phone picks one answer.',
+};
+
+const teamCountEl = document.getElementById('team-count');
+const teamNamesEl = document.getElementById('team-names');
+const teamStatusEl = document.getElementById('team-status');
+const teamListEl = document.getElementById('team-list');
+const shuffleTeamsBtn = document.getElementById('shuffle-teams');
+
+const quizQuestionsEl = document.getElementById('quiz-questions');
+const addQuestionBtn = document.getElementById('add-question');
+const saveQuizBtn = document.getElementById('save-quiz');
+const quizStartBtn = document.getElementById('quiz-start');
+const quizRevealBtn = document.getElementById('quiz-reveal');
+const quizNextBtn = document.getElementById('quiz-next');
+const quizScoresBtn = document.getElementById('quiz-scores');
+const quizEndBtn = document.getElementById('quiz-end');
+const quizStatusEl = document.getElementById('quiz-status');
+const quizLiveEl = document.getElementById('quiz-live');
+const quizBoardEl = document.getElementById('quiz-board');
+
+const LETTERS = ['A', 'B', 'C', 'D'];
+let quizDraft = [];
+let quizDirty = false;
+let quizLoaded = false;
+let quizLoadedSig = '';
+let teamNamesSig = '';
+
+function setAppMode(mode) {
+  state.appMode = MODE_HINTS[mode] ? mode : 'show';
+  for (const b of appModeButtons) b.classList.toggle('on', b.dataset.mode === state.appMode);
+  modeHintEl.textContent = MODE_HINTS[state.appMode];
+  for (const el of document.querySelectorAll('.show-only')) el.hidden = state.appMode !== 'show';
+  document.getElementById('teams-panel').hidden = state.appMode !== 'teams';
+  document.getElementById('quiz-panel').hidden = state.appMode !== 'quiz';
+  pushStageToOutputs();
+}
+
+// ---------- team picker ----------
+
+function renderTeams(data) {
+  if (!data) return;
+  state.teams = {
+    count: Number(data.count) || 4,
+    names: Array.isArray(data.names) ? data.names.slice() : [],
+    dealt: Boolean(data.dealt),
+    teams: Array.isArray(data.teams) ? data.teams : [],
+  };
+  if (document.activeElement !== teamCountEl) teamCountEl.value = state.teams.count;
+  const sig = state.teams.count + '|' + state.teams.names.join('|');
+  if (sig !== teamNamesSig) {
+    teamNamesSig = sig;
+    teamNamesEl.replaceChildren();
+    for (let i = 0; i < state.teams.count; i += 1) {
+      const row = document.createElement('label');
+      row.className = 'team-name-row';
+      const num = document.createElement('span');
+      num.className = 'team-num';
+      num.textContent = String(i + 1);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.maxLength = 24;
+      input.value = state.teams.names[i] || `Team ${i + 1}`;
+      input.dataset.team = String(i);
+      input.addEventListener('change', sendTeamsConfig);
+      row.append(num, input);
+      teamNamesEl.append(row);
+    }
+  }
+  const online = state.teams.teams.reduce((n, t) => n + t.members.filter((m) => m.online).length, 0);
+  teamStatusEl.textContent = !state.teams.dealt
+    ? 'Press Shuffle teams to assign phones.'
+    : `${online} phone${online === 1 ? '' : 's'} on ${state.teams.count} team${state.teams.count === 1 ? '' : 's'}`;
+  teamStatusEl.className = 'status' + (state.teams.dealt ? ' ok' : '');
+
+  teamListEl.replaceChildren();
+  for (const team of state.teams.teams) {
+    const card = document.createElement('div');
+    card.className = 'team-card';
+    card.style.setProperty('--team', team.color || '#5aa9ff');
+    const head = document.createElement('div');
+    head.className = 'team-card-head';
+    const num = document.createElement('span');
+    num.className = 'team-card-num';
+    num.textContent = `#${team.number}`;
+    const name = document.createElement('span');
+    name.textContent = team.name;
+    head.append(num, name);
+    const members = document.createElement('div');
+    members.className = 'team-card-members';
+    if (team.members.length) {
+      team.members.forEach((member, i) => {
+        const span = document.createElement('span');
+        if (!member.online) span.className = 'off';
+        span.textContent = member.name + (i < team.members.length - 1 ? ', ' : '');
+        members.append(span);
+      });
+    } else {
+      members.textContent = 'No phones yet';
+    }
+    card.append(head, members);
+    teamListEl.append(card);
+  }
+  pushStageToOutputs();
+}
+
+async function sendTeamsConfig() {
+  const count = Math.round(clamp(teamCountEl.value, 2, 12, 4));
+  teamCountEl.value = count;
+  const inputs = [...teamNamesEl.querySelectorAll('input[data-team]')];
+  const names = [];
+  for (let i = 0; i < count; i += 1) {
+    const input = inputs.find((el) => el.dataset.team === String(i));
+    names.push(input ? input.value : (state.teams.names[i] || `Team ${i + 1}`));
+  }
+  const out = await post('/api/teams/config', { count, names });
+  if (!out.ok) {
+    toast(out.error || 'Could not save the teams');
+    return;
+  }
+  renderTeams(out.teams);
+}
+
+teamCountEl.addEventListener('change', sendTeamsConfig);
+shuffleTeamsBtn.onclick = async () => {
+  const out = await post('/api/teams/shuffle', {});
+  if (!out.ok) {
+    toast(out.error || 'Could not pick teams');
+    return;
+  }
+  renderTeams(out.teams);
+  const dealt = out.teams.teams.reduce((n, t) => n + t.members.length, 0);
+  toast(dealt ? `Dealt ${dealt} phone${dealt === 1 ? '' : 's'} into ${out.teams.count} teams` : 'No online phones to assign');
+};
+
+// ---------- quiz ----------
+
+function blankQuestion() {
+  return { text: '', options: ['', '', '', ''], correct: 0 };
+}
+
+function loadQuizDraft(questions) {
+  quizDraft = (questions || []).map((q) => ({
+    text: q.text || '',
+    options: [0, 1, 2, 3].map((i) => (q.options && q.options[i]) || ''),
+    correct: Number.isInteger(q.correct) ? q.correct : 0,
+  }));
+  if (!quizDraft.length) quizDraft.push(blankQuestion());
+  quizDirty = false;
+  quizLoaded = true;
+  renderQuizEditor();
+}
+
+function renderQuizEditor() {
+  const active = Boolean(state.quiz?.active);
+  quizQuestionsEl.replaceChildren();
+  quizDraft.forEach((q, qi) => {
+    const card = document.createElement('div');
+    card.className = 'q-card';
+    card.dataset.index = String(qi);
+    const head = document.createElement('div');
+    head.className = 'q-head';
+    const label = document.createElement('span');
+    label.textContent = `Question ${qi + 1}`;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'small q-del';
+    del.textContent = 'Remove';
+    del.disabled = active;
+    del.onclick = () => {
+      quizDraft.splice(qi, 1);
+      if (!quizDraft.length) quizDraft.push(blankQuestion());
+      quizDirty = true;
+      renderQuizEditor();
+      updateQuizControls();
+    };
+    head.append(label, del);
+    card.append(head);
+
+    const text = document.createElement('input');
+    text.type = 'text';
+    text.maxLength = 300;
+    text.placeholder = 'Question';
+    text.value = q.text;
+    text.disabled = active;
+    text.dataset.field = 'text';
+    text.addEventListener('input', () => {
+      quizDraft[qi].text = text.value;
+      quizDirty = true;
+      updateQuizControls();
+    });
+    card.append(text);
+
+    q.options.forEach((value, oi) => {
+      const row = document.createElement('label');
+      row.className = 'q-opt';
+      const letter = document.createElement('span');
+      letter.className = 'q-letter';
+      letter.textContent = LETTERS[oi];
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.maxLength = 120;
+      input.placeholder = `Answer ${LETTERS[oi]}`;
+      input.value = value;
+      input.disabled = active;
+      input.dataset.field = 'option';
+      input.dataset.option = String(oi);
+      input.addEventListener('input', () => {
+        quizDraft[qi].options[oi] = input.value;
+        quizDirty = true;
+        updateQuizControls();
+      });
+      row.append(letter, input);
+      card.append(row);
+    });
+
+    const correctRow = document.createElement('label');
+    correctRow.className = 'q-correct';
+    correctRow.append(document.createTextNode('Correct answer'));
+    const select = document.createElement('select');
+    LETTERS.forEach((letter, oi) => select.append(new Option(letter, String(oi))));
+    select.value = String(q.correct);
+    select.disabled = active;
+    select.addEventListener('change', () => {
+      quizDraft[qi].correct = Number(select.value) || 0;
+      quizDirty = true;
+      updateQuizControls();
+    });
+    correctRow.append(select);
+    card.append(correctRow);
+
+    quizQuestionsEl.append(card);
+  });
+}
+
+function cleanQuizDraft() {
+  const questions = [];
+  for (const q of quizDraft) {
+    const options = [];
+    let correct = 0;
+    q.options.forEach((raw, i) => {
+      const text = String(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!text) return;
+      if (i === q.correct) correct = options.length;
+      options.push(text);
+    });
+    questions.push({
+      text: String(q.text).replace(/\s+/g, ' ').trim().slice(0, 300),
+      options,
+      correct,
+    });
+  }
+  return questions;
+}
+
+function updateQuizControls() {
+  const q = state.quiz;
+  const active = Boolean(q?.active);
+  const phase = q?.phase || 'idle';
+  const total = q?.total || 0;
+  const index = q?.index ?? -1;
+  const saved = total > 0;
+  quizStartBtn.disabled = active || !saved || quizDirty;
+  quizRevealBtn.disabled = !active || phase !== 'question';
+  const isLast = active && index + 1 >= total;
+  quizNextBtn.disabled = !active || phase === 'scores' && isLast;
+  quizNextBtn.textContent = isLast && phase !== 'scores' ? 'Show scoreboard' : 'Next question';
+  quizScoresBtn.disabled = !active;
+  quizEndBtn.disabled = !active;
+  quizEndBtn.hidden = !active;
+  saveQuizBtn.disabled = active;
+  addQuestionBtn.disabled = active;
+  quizStartBtn.textContent = active ? 'Quiz running' : 'Start quiz';
+
+  let status = 'Add questions, then save them.';
+  let kind = '';
+  if (active) {
+    kind = 'ok';
+    if (phase === 'question') status = `Question ${index + 1} of ${total} · ${q.answered} answered`;
+    else if (phase === 'revealed') status = `Answer: ${LETTERS[q.question?.correct] || '?'} · ${q.answered} answered`;
+    else if (phase === 'scores') status = 'Scoreboard on screen';
+  } else if (quizDirty) {
+    status = 'Save the questions before you start.';
+    kind = 'warn';
+  } else if (saved) {
+    status = `${total} question${total === 1 ? '' : 's'} ready`;
+  }
+  quizStatusEl.textContent = status;
+  quizStatusEl.className = 'status' + (kind ? ' ' + kind : '');
+}
+
+function renderQuizLive() {
+  const q = state.quiz;
+  quizLiveEl.replaceChildren();
+  quizBoardEl.replaceChildren();
+  if (!q?.active) {
+    quizLiveEl.hidden = true;
+    quizBoardEl.hidden = true;
+    pushStageToOutputs();
+    return;
+  }
+  quizLiveEl.hidden = false;
+  if (q.question && q.phase !== 'scores') {
+    const head = document.createElement('div');
+    head.className = 'quiz-live-q';
+    head.textContent = `${q.index + 1}. ${q.question.text}`;
+    quizLiveEl.append(head);
+    q.question.options.forEach((text, i) => {
+      const row = document.createElement('div');
+      row.className = 'quiz-live-opt' + (q.phase === 'revealed' && q.question.correct === i ? ' correct' : '');
+      const letter = document.createElement('span');
+      letter.className = 'q-letter';
+      letter.textContent = LETTERS[i];
+      const label = document.createElement('span');
+      label.textContent = text;
+      const cnt = document.createElement('span');
+      cnt.className = 'cnt';
+      cnt.textContent = String(q.counts?.[i] || 0);
+      row.append(letter, label, cnt);
+      quizLiveEl.append(row);
+    });
+  }
+  if (q.phase === 'scores') {
+    quizBoardEl.hidden = false;
+    const title = document.createElement('div');
+    title.className = 'hint left';
+    title.textContent = 'Scoreboard';
+    quizBoardEl.append(title);
+    if (!q.scores?.length) {
+      const none = document.createElement('div');
+      none.className = 'hint';
+      none.textContent = 'No phones joined yet.';
+      quizBoardEl.append(none);
+    }
+    for (const row of q.scores || []) {
+      const el = document.createElement('div');
+      el.className = 'quiz-board-row';
+      const name = document.createElement('span');
+      name.textContent = row.name + (row.online ? '' : ' (offline)');
+      const sc = document.createElement('span');
+      sc.className = 'sc';
+      sc.textContent = String(row.score);
+      el.append(name, sc);
+      quizBoardEl.append(el);
+    }
+  } else {
+    quizBoardEl.hidden = true;
+  }
+  pushStageToOutputs();
+}
+
+function renderQuiz(data) {
+  if (!data) return;
+  state.quiz = data;
+  if (!data.active) {
+    const sig = JSON.stringify(data.questions);
+    if (!quizLoaded || (!quizDirty && sig !== quizLoadedSig)) {
+      loadQuizDraft(data.questions);
+      quizLoadedSig = sig;
+    }
+  }
+  renderQuizEditor();
+  updateQuizControls();
+  renderQuizLive();
+}
+
+addQuestionBtn.onclick = () => {
+  quizDraft.push(blankQuestion());
+  quizDirty = true;
+  renderQuizEditor();
+  updateQuizControls();
+  quizQuestionsEl.lastElementChild?.scrollIntoView?.({ block: 'nearest' });
+};
+
+saveQuizBtn.onclick = async () => {
+  const out = await post('/api/quiz', { op: 'save', questions: cleanQuizDraft() });
+  if (!out.ok) {
+    toast(out.error || 'Could not save the questions');
+    return;
+  }
+  quizDirty = false;
+  renderQuiz(out.quiz);
+  const n = out.quiz.questions.length;
+  toast(`Saved ${n} question${n === 1 ? '' : 's'}`);
+};
+
+async function quizOp(op) {
+  const out = await post('/api/quiz', { op });
+  if (!out.ok) {
+    toast(out.error || 'Quiz action failed');
+    return;
+  }
+  renderQuiz(out.quiz);
+}
+
+quizStartBtn.onclick = () => quizOp('start');
+quizRevealBtn.onclick = () => quizOp('reveal');
+quizNextBtn.onclick = () => quizOp('next');
+quizScoresBtn.onclick = () => quizOp('scores');
+quizEndBtn.onclick = () => quizOp('end');
+
+// The output windows and NDI draw the team board and the quiz screen from this.
+function stageMessage() {
+  const q = state.quiz;
+  return {
+    type: 'stage',
+    mode: state.appMode,
+    teams: state.teams,
+    quiz: q ? {
+      active: q.active,
+      phase: q.phase,
+      index: q.index,
+      total: q.total,
+      question: q.question,
+      counts: q.counts,
+      answered: q.answered,
+    } : null,
+    scores: q?.scores || [],
+  };
+}
+
+function pushStageToOutputs() {
+  const message = stageMessage();
+  for (const rec of state.outputs) {
+    try {
+      rec.win.postMessage(message, '*');
+    } catch {
+      /* window is gone */
+    }
+  }
+}
+
+for (const b of appModeButtons) {
+  b.onclick = async () => {
+    if (b.dataset.mode === state.appMode) return;
+    const out = await post('/api/mode', { mode: b.dataset.mode });
+    if (!out.ok) {
+      toast(out.error || 'Could not change the mode');
+      return;
+    }
+    setAppMode(out.mode);
+    renderTeams(out.teams);
+    renderQuiz(out.quiz);
+    if (out.mode !== 'show') {
+      clearInterval(showTimer);
+      midi.showOn = false;
+      setBeatStatus('stopped');
+    }
+    toast(out.mode === 'show' ? 'Light show mode' : out.mode === 'teams' ? 'Team picker mode' : 'Quiz mode');
+  };
+}
+
 // ---------- start ----------
 
 async function startDashboard(given) {
@@ -2369,6 +3176,15 @@ async function startDashboard(given) {
   setQuality(info.settings?.quality || 'low');
   setPattern(info.settings?.pattern || 'all');
   setColor(info.settings?.color || 'white');
+  if (info.teams?.count) {
+    state.teams = {
+      count: Number(info.teams.count) || 4,
+      names: Array.isArray(info.teams.names) ? info.teams.names.slice() : state.teams.names,
+      dealt: false,
+      teams: [],
+    };
+  }
+  setAppMode(info.mode || 'show');
   setJoinSteps(info);
   if (!qrImage) {
     qrImage = new Image();
@@ -2390,6 +3206,9 @@ async function startDashboard(given) {
   };
   es.addEventListener('state', (e) => syncDevices(JSON.parse(e.data)));
   es.addEventListener('offer', (e) => onOffer(JSON.parse(e.data)));
+  es.addEventListener('mode', (e) => setAppMode(JSON.parse(e.data).mode));
+  es.addEventListener('teams', (e) => renderTeams(JSON.parse(e.data)));
+  es.addEventListener('quiz', (e) => renderQuiz(JSON.parse(e.data)));
 }
 
 async function init() {
@@ -2406,7 +3225,8 @@ init()
   .then(() => {
     buildBeats();
     renderProgram();
-    renderNdi();
+    renderOutputs();
+    pollOutputStatus();
     updateMidiControls();
     renderMidiStatus();
   })

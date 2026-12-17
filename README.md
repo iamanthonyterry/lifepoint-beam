@@ -29,7 +29,7 @@ Make a file you can copy to other computers:
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist
 ```
 
-The `.dmg` and `.zip` appear in `dist/` (for example `dist/LifepointBeam-0.3.5-mac.dmg` and `dist/LifepointBeam-0.3.5-mac.zip`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
+The `.dmg` and `.zip` appear in `dist/` (for example `dist/LifepointBeam-0.4.0-mac.dmg` and `dist/LifepointBeam-0.4.0-mac.zip`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
 
 The `.zip` is for updates. Keep it with the `.dmg` when you publish a release.
 
@@ -105,23 +105,27 @@ On a phone, the dashboard address shows only a dark screen with the app name. Th
 
 **Flip camera** switches the program phone between its front and back camera. It works only when the phones send video, because the front camera usually has no light.
 
-**Fill screen** makes the picture fill the whole screen and crops the sides. Press it again for the whole picture with black bars. This also applies to NDI.
+**Fill screen** makes the picture fill the whole screen and crops the sides. Press it again for the whole picture with black bars. This also applies to NDI and Syphon.
 
-**Output.** Click a tile to put that phone on the output. The tile gets a red border and a PROGRAM tag. **Open output window** opens a separate window with that feed, full screen. Open one window per screen and drag each one to the display you want. Click the window for fullscreen. **Clear** makes the output black.
+**Output.** Click a tile to put that phone on the output. The tile gets a red border and a PROGRAM tag. Under **New output**, choose the output you want and press **Add output**:
+
+- **Screen window** opens a separate window with that feed. Open one window per screen and drag each one to the display you want. Click the window for fullscreen. Press **Close** on its row to close it.
+- **NDI** publishes the feed as an NDI source called `Lifepoint Beam`. Any NDI receiver on the network sees it: NDI Studio Monitor, OBS, vMix, a switcher. Choose the NDI size under **New output**: 1280x720, 1920x1080 or 3840x2160 (4K). The choice is saved on this laptop.
+- **Syphon** (macOS) publishes the feed as a Syphon server called `Lifepoint Beam`. Any Syphon receiver on the Mac sees it.
+
+Each output has a row in the output list. Press **Stop** on the NDI or Syphon row to remove that output. **Clear** makes the output black. NDI and Syphon keep running when you minimize or hide the dashboard window, so you can leave the output on the screen.
 
 **Join QR on output.** Puts the join code on the main output, so people can scan it from the screen. **Corner** keeps the feed and puts the code in a small white card. **Full screen** replaces the feed with a large code. Corner and full screen show on every output window and on NDI. Choose **Off** to go back to the feed alone. Set the card place (**Bottom right**, **Bottom left**, **Top right**, or **Top left**), its **Size** (**Small**, **Medium**, or **Large**), its **Caption** (clear the caption for no text), and **Show web address under the code** in **Settings**. The corner options are saved on this laptop.
 
 In the default mode, phones still need the certificate first, one time each. That code is in **Add phones**. Public-domain HTTPS skips that step.
 
-**NDI.** Press **Start** next to NDI to publish the program feed as an NDI source called `Lifepoint Beam`. Any NDI receiver on the network sees it: NDI Studio Monitor, OBS, vMix, a switcher. Press **Stop** to remove it. NDI keeps running when you minimize or hide the dashboard window, so you can leave the output on the screen.
+The NDI and Syphon picture runs at 25 frames per second. The NDI size is 1280x720 by default. The phone picture usually sits in the middle with black bars at the sides, unless **Fill screen** is on. The output row shows the frame count, so you can see it is running.
 
-The picture is 1280x720 at 25 frames per second. The phone picture usually sits in the middle with black bars at the sides, unless **Fill screen** is on. The row shows the frame count, so you can see it is running.
+NDI needs a native library. `npm install` puts it in place (the `grandi` package, with prebuilt files for this Mac). Syphon needs the `node-syphon` package and its macOS framework. `npm install` gets both. On a computer where Syphon is missing or is not a Mac, the **Syphon** choice is greyed out and says not available.
 
-NDI needs a native library. `npm install` puts it in place (the `grandi` package, with prebuilt files for this Mac). If it is missing, the row says `NDI not available`.
+A web page cannot send NDI or Syphon by itself. The dashboard draws the program feed, turns each picture into a JPEG and sends it to the local server, and the server publishes it to NDI or Syphon. One picture is about 60 KB instead of 3.7 MB of raw pixels, so the cost is small.
 
-A web page cannot send NDI by itself. The dashboard draws the program feed, turns each picture into a JPEG and sends it to the local server, and the server publishes it. One picture is about 60 KB instead of 3.7 MB of raw pixels, so the cost is small.
-
-NDI only runs while the dashboard page is open. When you close the page, the source stops after 3 seconds. If the page stops sending pictures for 5 seconds, the source also stops, so a frozen frame never stays on the network. A page reload keeps the source, because the page reconnects within the 3 seconds.
+NDI and Syphon only run while the dashboard page is open. When you close the page, the output stops after 3 seconds. If the page stops sending pictures for 5 seconds, the output also stops, so a frozen frame never stays on the network. A page reload keeps the output, because the page reconnects within the 3 seconds.
 
 **Add phones** opens the one QR code that sets up a phone.
 
@@ -170,6 +174,41 @@ What you need:
 In this mode, the join QR code, the QR on the output, and the NDI QR code use `https://show.example.com:8443/join` (or your HTTPS port). Plain `http://` requests to `/join`, `/install`, or `/setup.html` go straight to that address, so the phone does not see the certificate setup page. The **Add phones** steps leave out the certificate steps. `/ca.crt` is not served.
 
 Renew the public certificate before it expires. Replace `server.crt` and `server.key`, then restart the server or app. Phones need no new setup.
+
+## Modes
+
+The dashboard has three modes. Pick one under **Mode** on the dashboard.
+
+- **Light show** is the default mode. Phones blink on the beat and send the camera feed, as below.
+- **Team picker** deals the phones into teams at random.
+- **Quiz** shows questions on the phones and on every output (output windows, NDI and Syphon), takes one answer from each phone, and keeps a scoreboard.
+
+Each phone gets a random silly game name when it joins, such as **Wobbly Pickle**. The name shows on the phone, on the dashboard tile, on the team board and on the scoreboard. Change it under **…** on a phone tile.
+
+When you leave Light show, the phones stop blinking and close the camera. When you go back to Light show, the camera starts again. Phones that join while another mode is on open straight into that mode, with no camera question.
+
+### Team picker
+
+1. Choose **Team picker** under **Mode**.
+2. Set the number of teams (2 to 12) and type a name for each team. Team names can have up to 24 characters.
+3. Press **Shuffle teams**.
+
+The laptop puts the online phones in a random order and deals them out one by one, so the teams have the same size, give or take one. Each phone shows its team number, team name and team colour. The team list on the dashboard and the team board on every output (output windows, NDI and Syphon) show who is on each team. Press **Shuffle teams** again for a new deal. A phone that joins after the deal goes to the team with the fewest phones.
+
+### Quiz
+
+1. Choose **Quiz** under **Mode**.
+2. Type each question and up to four answers. Pick the correct answer from the **Correct answer** list. Leave an answer empty to remove it. A question needs at least two answers.
+3. Press **Save questions**. Press **Add question** to add more questions and **Remove** to delete one.
+4. Press **Start quiz**.
+
+Each phone shows the question and the answer buttons. A phone can pick one answer. The answer locks in and cannot change. The dashboard shows how many phones picked each answer. Every output (output windows, NDI and Syphon) shows the question and the answers, and the phone shows **Answer locked in**.
+
+Press **Reveal answer**. Every output and the phones mark the correct answer in green. Each phone shows its own result and score. Each correct answer adds 1 point.
+
+Press **Next question** to go on. On the last question the button says **Show scoreboard**. Press **Scoreboard** at any time to show the top scores on every output and on the phones. The scoreboard lists each phone by game name and score. Press **End quiz** to stop the quiz. Edit the questions again after the quiz ends.
+
+Questions are stored in the server until you change them or close the app.
 
 ## Show controls
 
@@ -240,7 +279,7 @@ This starts its own server on ports 19080 and 19443 with a temporary certificate
 - The **Updates** section shows the app version and update states, keeps the ready state after a reload, calls the app bridge to check and restart, keeps the update button hidden in a web browser, and the updater wiring checks on start and every 4 hours, reports status, and blocks calls from other origins. The release config uses GitHub Releases with a Mac build.
 - The health strip shows offline, hidden, unsynced, clock error and screen-light phones. **Remove offline phones** clears them.
 - The setup page opens the show when the phone trusts the certificate, and explains the two failure reasons: the certificate is not trusted yet, or the laptop cannot be reached.
-- The dashboard offers off, corner and full screen join QR. The corner place, size, caption and web address options, the video quality controls, and the beat list are in **Settings** and are not in the main sidebar. The QR options are saved for the next dashboard load, and the dialog shows feedback for changes made inside it. **Open output window** opens a real output window that shows the selected corner QR and keeps the feed visible, follows the corner options and a switch to full screen, hides the QR when set to Off, and keeps a long caption inside the card.
+- The dashboard offers off, corner and full screen join QR. The corner place, size, caption and web address options, the video quality controls, and the beat list are in **Settings** and are not in the main sidebar. The QR options are saved for the next dashboard load, and the dialog shows feedback for changes made inside it. **Add output** with **Screen window** opens a real output window that shows the selected corner QR and keeps the feed visible, follows the corner options and a switch to full screen, hides the QR when set to Off, and keeps a long caption inside the card. The output choice lists **Screen window**, **NDI** and **Syphon**.
 - **Show check** lists all eight checks with Pass or Fail and a next step. It reports a blocked Local Network permission with a fix action, passes when phones, video, output, QR and NDI are ready, and fails cleanly with no phones. It fails for a loopback-only laptop address, screen-light or unsynced phones, weak clocks, video that does not arrive, a missing picture on the output, Join QR with no place to show it, and NDI with stalled frames.
 - The Local Network check reads the Mac default route, does not trust a VPN tunnel for the answer, and maps blocked, refused, timeout and no-network errors to the right result.
 - The host PIN locks other browsers and the NDI socket, refuses a wrong PIN, slows down repeated guesses, opens with the right one, and can be removed. The PIN file holds a hash, not the digits.
@@ -261,11 +300,13 @@ electron/updater.cjs  the app update checks and status messages
 electron/server-lifecycle.cjs  the server restart steps
 electron/local-network.cjs  the macOS Local Network check
 electron/public-domain.cjs  public-domain HTTPS setting and certificate checks
+electron/syphon.cjs  the Syphon output (macOS)
+scripts/setup.js    fetches the pinned Syphon framework for builds
 public/console.*    the host dashboard
 public/qr-options.js  shared join QR choices
 public/join.*       the phone page
 public/setup.*      the one-scan setup page
-public/out.*          the output window
+public/out.*          the output window (video, join QR, team board and quiz screen)
 RELEASING.md        the release checklist
 .github/workflows/build.yml  builds installers and GitHub Releases
 test/               the saved fake-camera checks: npm test

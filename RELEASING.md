@@ -139,6 +139,8 @@ curl -fsSL https://github.com/iamanthonyterry/lifepoint-beam/releases/latest/dow
 
 Download the `.dmg` on another Mac that has the old version installed. The build is not signed with an Apple Developer certificate, so macOS may block the first open. Use **System Settings > Privacy & Security > Open Anyway** as the README says.
 
+Optional: on the release page, press the edit button, add a short note about what changed, then press **Update release**. This changes only the text, not the files.
+
 ## 9. Check the update
 
 - Install the new version on a test Mac. Open **Settings > Updates** and press **Check for updates**. It must say **Up to date**.
@@ -148,7 +150,19 @@ Download the `.dmg` on another Mac that has the old version installed. The build
 
 ## 10. If a release fails
 
-If the workflow fails before it makes a public GitHub Release (no release, or only draft releases):
+### The job is cancelled before it starts
+
+If the annotation says `The job was not acquired by Runner of type hosted`, GitHub had no Mac runner free. The tag and commit are fine. Get the run ID from `gh run list --workflow build.yml --limit 5`, then run the workflow again:
+
+```bash
+gh run rerun <run-id>
+```
+
+If it fails the same way more than once, wait and run `gh run rerun` again. Do not delete the tag for this error.
+
+### The workflow fails after it starts
+
+If there is no public GitHub Release for the tag (no release, or only draft releases):
 
 1. Read the failed log:
    ```bash
@@ -165,6 +179,8 @@ If the workflow fails before it makes a public GitHub Release (no release, or on
 
 Do this only when no public GitHub Release exists for the tag.
 
-If a GitHub Release exists with wrong or missing files, do not reuse the version. Make the next patch version `X.Y.(Z+1)`. The installed app looks for a higher version, so a new patch version is the safe fix.
+### A public GitHub Release has wrong or missing files
+
+Do not reuse the version. Make the next patch version `X.Y.(Z+1)`. The installed app looks for a higher version, so a new patch version is the safe fix.
 
 Do not edit `latest-mac.yml` or rename release files by hand. The workflow makes these files with matching sizes and hashes. You can edit the release text on GitHub without changing the files.

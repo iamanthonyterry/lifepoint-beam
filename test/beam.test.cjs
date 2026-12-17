@@ -1335,6 +1335,15 @@ async function checkUpdaterModule() {
 function checkReleaseConfig() {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const signingSecrets = ['CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID'];
+  const signingStep = run => {
+    const at = workflow.indexOf('        run: ' + run + '\n');
+    if (at === -1) return false;
+    const next = workflow.indexOf('\n      - ', at);
+    const step = workflow.slice(at, next === -1 ? undefined : next);
+    return signingSecrets.every(name => step.includes(name + ': ${{ secrets.' + name + ' }}'));
+  };
+  const signingMapped = signingStep('npm run release:mac') && signingStep('npm run build:mac');
   const ok = pkg.build?.publish?.provider === 'github' &&
     pkg.build?.publish?.owner === 'iamanthonyterry' && pkg.build?.publish?.repo === 'lifepoint-beam' &&
     pkg.build?.publish?.releaseType === 'release' &&
@@ -1348,6 +1357,7 @@ function checkReleaseConfig() {
     /tags:\s*\[['"]v\*['"]\]/.test(workflow) && /workflow_dispatch/.test(workflow) &&
     workflow.includes('npm run release:mac') && workflow.includes('npm run build:mac') &&
     workflow.includes('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}') &&
+    signingMapped &&
     workflow.includes('macos-latest') && !workflow.includes('windows-latest');
   check('release config publishes public GitHub releases from version tags for Mac', ok);
 }

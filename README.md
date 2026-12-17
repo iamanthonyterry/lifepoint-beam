@@ -29,7 +29,7 @@ Make a file you can copy to other computers:
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist
 ```
 
-The `.dmg` and `.zip` appear in `dist/` (for example `dist/LifepointBeam-0.4.0-mac.dmg` and `dist/LifepointBeam-0.4.0-mac.zip`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
+The `.dmg` and `.zip` appear in `dist/` (for example `dist/LifepointBeam-0.4.0-mac.dmg` and `dist/LifepointBeam-0.4.0-mac.zip`). This local build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed local build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only. A local build is not notarized. GitHub release builds are signed and notarized.
 
 The `.zip` is for updates. Keep it with the `.dmg` when you publish a release.
 
@@ -56,7 +56,7 @@ The installed app checks for updates 5 seconds after it starts, then every 4 hou
 
 A copy started with `npm run app` cannot update itself. The Updates section says that updates work only in the installed app. In a web browser, the Updates section says to open the app.
 
-The Mac build is not signed with an Apple Developer certificate. macOS may block the first open as described above. Automatic install on macOS needs a stable code-signing certificate. A build signed with an Apple Developer certificate can install updates by itself. Without one, download the new DMG and install it by hand.
+The Mac build in a GitHub Release is signed with the Apple Developer ID certificate for Roses as Humans LLC and notarized by Apple. macOS opens it without the block above. Automatic install needs the installed app and the update to have the same signature. If you have an older unsigned build, install the first signed version by hand one time. After that, **Restart to update** works. A local build made with `CSC_IDENTITY_AUTO_DISCOVERY=false` is not signed and cannot install a signed update by itself.
 
 The build gives the app its own executable ID and a local network reason text. So macOS asks for permission for Lifepoint Beam alone, and shows the reason.
 

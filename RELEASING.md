@@ -72,7 +72,7 @@ Tag the release commit. Use the same version as `package.json`, with `v` in fron
 git tag vX.Y.Z
 ```
 
-For this release, the tag is `v0.3.5`. Check that the tag points at the release commit:
+For example, if `package.json` has version `0.4.0`, make the tag `v0.4.0`. Check that the tag points at the release commit:
 
 ```bash
 git show --stat vX.Y.Z
@@ -117,7 +117,21 @@ For a tag, the workflow runs `npm run release:mac` with `GH_TOKEN`. It builds:
 
 Then it publishes these files in a GitHub Release for the tag. The `.zip` and `latest-mac.yml` are for the updater. Keep them on the release.
 
-If you start **Build installers** by hand from the Actions tab, it builds the files and uploads them as workflow artifacts. It makes no GitHub Release.
+If you start **Build installers** by hand from the Actions tab, it signs and notarizes the Mac build, uploads the files as workflow artifacts, and makes no GitHub Release.
+
+### Signing and notarization
+
+The workflow signs the Mac app with an Apple Developer ID certificate and sends it to Apple for notarization. GitHub runs these steps with five repository secrets:
+
+- `CSC_LINK`: the `.p12` certificate file as one line of base64 text.
+- `CSC_KEY_PASSWORD`: the password for the `.p12` file.
+- `APPLE_ID`: the Apple Account email for the team.
+- `APPLE_APP_SPECIFIC_PASSWORD`: an app-specific password for that Apple Account.
+- `APPLE_TEAM_ID`: `GAYT638PXY`.
+
+Both the tag release step and the manual build step use these secrets. If a secret is missing or wrong, the Mac job fails. Fix the secret on GitHub, then follow **The workflow fails after it starts** below. Do not make a public release with an unsigned build.
+
+The certificate expires on **February 1, 2027**. Export a new certificate before then and update `CSC_LINK` and `CSC_KEY_PASSWORD` in the repository secrets.
 
 ## 8. Check the GitHub Release
 
@@ -137,16 +151,23 @@ Open the release page and check:
 curl -fsSL https://github.com/iamanthonyterry/lifepoint-beam/releases/latest/download/latest-mac.yml
 ```
 
-Download the `.dmg` on another Mac that has the old version installed. The build is not signed with an Apple Developer certificate, so macOS may block the first open. Use **System Settings > Privacy & Security > Open Anyway** as the README says.
+Download the `.dmg` on a Mac and open it. The build is signed and notarized, so macOS does not block it. To check the app, run:
+
+```bash
+codesign -dv --verbose=4 "/Applications/Lifepoint Beam.app"
+spctl -a -vv "/Applications/Lifepoint Beam.app"
+```
+
+The first command must show `Developer ID Application: Roses as Humans LLC (GAYT638PXY)` and `TeamIdentifier=GAYT638PXY`. The second command must say `accepted` and `Notarized Developer ID`.
 
 Optional: on the release page, press the edit button, add a short note about what changed, then press **Update release**. This changes only the text, not the files.
 
 ## 9. Check the update
 
 - Install the new version on a test Mac. Open **Settings > Updates** and press **Check for updates**. It must say **Up to date**.
-- On a Mac with an older installed version (`0.3.5` or later), press **Check for updates**. It must find the new version and show **Restart to update**.
-- Automatic install on Mac needs a build signed with a stable Apple Developer certificate. The current workflow makes a build without an Apple Developer certificate. Without that certificate, **Restart to update** can fail. Tell users to download the new `.dmg` and install it by hand. To turn on automatic install, sign the app with the same certificate for each release, and tell users to install the first signed version by hand.
-- `0.3.5` is the first version with the updater. Users must install `0.3.5` once by hand. Older versions cannot find updates.
+- Users with a build before `v0.4.0` must install the first signed version by hand one time. Those builds have no Developer ID signature, so macOS cannot install a signed update over them. After that, later signed builds can use **Restart to update**.
+- On a Mac with a signed version installed, press **Check for updates**. It must find the newer signed version and show **Restart to update**. Press it and check that the new version opens.
+- `0.3.5` is the first version with the updater. Older versions cannot find updates.
 
 ## 10. If a release fails
 

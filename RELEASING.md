@@ -148,21 +148,22 @@ Download the `.dmg` on another Mac that has the old version installed. The build
 
 ## 10. If a release fails
 
-If the workflow fails before it makes a GitHub Release:
+If the workflow fails before it makes a public GitHub Release (no release, or only draft releases):
 
 1. Read the failed log:
    ```bash
    gh run view <run-id> --log-failed
    ```
 2. Fix the cause and commit the fix on `main`.
-3. Delete the tag locally and on GitHub:
+3. Delete every draft release for the version on the GitHub **Releases** page.
+4. Delete the tag locally and on GitHub:
    ```bash
    git tag -d vX.Y.Z
    git push origin :refs/tags/vX.Y.Z
    ```
-4. Make the tag again on the fixed commit, then push `main` and the tag again.
+5. Make the tag again on the fixed commit, then push `main` and the tag again.
 
-Do this only when no GitHub Release exists for the tag.
+Do this only when no public GitHub Release exists for the tag.
 
 If a GitHub Release exists with wrong or missing files, do not reuse the version. Make the next patch version `X.Y.(Z+1)`. The installed app looks for a higher version, so a new patch version is the safe fix.
 

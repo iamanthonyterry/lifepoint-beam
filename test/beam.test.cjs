@@ -1337,6 +1337,8 @@ function checkReleaseConfig() {
   const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
   const ok = pkg.build?.publish?.provider === 'github' &&
     pkg.build?.publish?.owner === 'iamanthonyterry' && pkg.build?.publish?.repo === 'lifepoint-beam' &&
+    pkg.build?.publish?.releaseType === 'release' &&
+    pkg.devDependencies?.['electron-builder'] === '25.1.8' &&
     pkg.build?.mac?.target?.includes('dmg') && pkg.build?.mac?.target?.includes('zip') &&
     pkg.build?.mac?.artifactName === 'LifepointBeam-${version}-mac.${ext}' &&
     Boolean(pkg.dependencies?.['electron-updater']) &&
@@ -1347,7 +1349,7 @@ function checkReleaseConfig() {
     workflow.includes('npm run release:mac') && workflow.includes('npm run build:mac') &&
     workflow.includes('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}') &&
     workflow.includes('macos-latest') && !workflow.includes('windows-latest');
-  check('release config publishes GitHub releases from version tags for Mac', ok);
+  check('release config publishes public GitHub releases from version tags for Mac', ok);
 }
 
 async function checkUpdaterSettings() {

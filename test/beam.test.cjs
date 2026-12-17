@@ -1335,15 +1335,22 @@ async function checkUpdaterModule() {
 function checkReleaseConfig() {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
-  const signingSecrets = ['CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID'];
-  const signingStep = run => {
+  const stepText = run => {
     const at = workflow.indexOf('        run: ' + run + '\n');
-    if (at === -1) return false;
+    if (at === -1) return '';
     const next = workflow.indexOf('\n      - ', at);
-    const step = workflow.slice(at, next === -1 ? undefined : next);
-    return signingSecrets.every(name => step.includes(name + ': ${{ secrets.' + name + ' }}'));
+    return workflow.slice(at, next === -1 ? undefined : next);
   };
-  const signingMapped = signingStep('npm run release:mac') && signingStep('npm run build:mac');
+  const appleSecrets = ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID'];
+  const buildSteps = [stepText('npm run release:mac'), stepText('npm run build:mac')];
+  const signingMapped = buildSteps.every(step =>
+    appleSecrets.every(name => step.includes(name + ': ${{ secrets.' + name + ' }}')) &&
+    !step.includes('CSC_LINK'));
+  const keychainReady = workflow.includes('security import') &&
+    workflow.includes('security set-key-partition-list') &&
+    workflow.includes('CSC_LINK: ${{ secrets.CSC_LINK }}') &&
+    workflow.includes('CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}') &&
+    workflow.includes('CSC_KEYCHAIN=$KEYCHAIN');
   const ok = pkg.build?.publish?.provider === 'github' &&
     pkg.build?.publish?.owner === 'iamanthonyterry' && pkg.build?.publish?.repo === 'lifepoint-beam' &&
     pkg.build?.publish?.releaseType === 'release' &&
@@ -1357,7 +1364,7 @@ function checkReleaseConfig() {
     /tags:\s*\[['"]v\*['"]\]/.test(workflow) && /workflow_dispatch/.test(workflow) &&
     workflow.includes('npm run release:mac') && workflow.includes('npm run build:mac') &&
     workflow.includes('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}') &&
-    signingMapped &&
+    signingMapped && keychainReady &&
     workflow.includes('macos-latest') && !workflow.includes('windows-latest');
   check('release config publishes public GitHub releases from version tags for Mac', ok);
 }

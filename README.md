@@ -301,7 +301,7 @@ electron/server-lifecycle.cjs  the server restart steps
 electron/local-network.cjs  the macOS Local Network check
 electron/public-domain.cjs  public-domain HTTPS setting and certificate checks
 electron/syphon.cjs  the Syphon output (macOS)
-scripts/setup.js    fetches the pinned Syphon framework for builds
+scripts/setup.cjs    fetches the pinned Syphon framework for builds
 public/console.*    the host dashboard
 public/qr-options.js  shared join QR choices
 public/join.*       the phone page

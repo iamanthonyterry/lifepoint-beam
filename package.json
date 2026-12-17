@@ -13,7 +13,7 @@
     "dist": "electron-builder",
     "build:mac": "electron-builder --mac dmg zip --arm64",
     "release:mac": "electron-builder --mac dmg zip --arm64 --publish always",
-    "setup": "node scripts/setup.js"
+    "setup": "node scripts/setup.cjs"
   },
   "dependencies": {
     "electron-updater": "^6.8.11",

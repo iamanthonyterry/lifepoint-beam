@@ -29,7 +29,7 @@ Make a file you can copy to other computers:
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist
 ```
 
-The `.dmg` appears in `dist/` (for example `dist/Lifepoint Beam-0.3.3-arm64.dmg`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
+The `.dmg` appears in `dist/` (for example `dist/Lifepoint Beam-0.3.4-arm64.dmg`). This build is for Apple Silicon Macs and is not signed with an Apple Developer certificate. It opens at once on this Mac. On another Mac, macOS 15 and later blocks such an app the first time: open **System Settings > Privacy & Security**, then press **Open Anyway**. On older macOS, right-click the app and choose **Open**. For a signed build, take away the `CSC_IDENTITY_AUTO_DISCOVERY=false` part. Then the Mac must have one signing certificate only.
 
 The build gives the app its own executable ID and a local network reason text. So macOS asks for permission for Lifepoint Beam alone, and shows the reason.
 

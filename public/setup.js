@@ -22,7 +22,8 @@ let showUrl = '';
 async function loadInfo() {
   try {
     const info = await (await fetch('/api/info', { cache: 'no-store' })).json();
-    showUrl = `https://${location.hostname}:${info.httpsPort}/join`;
+    const host = info.publicDomain || location.hostname;
+    showUrl = `https://${host}:${info.httpsPort}/join`;
   } catch {
     showUrl = `https://${location.hostname}:8443/join`;
   }

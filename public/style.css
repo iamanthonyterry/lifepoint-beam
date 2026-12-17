@@ -265,17 +265,6 @@ select {
 .ndi-row #ndi-state { flex: 1; }
 #clear-program { margin-top: 10px; }
 
-#qr-corner-options {
-  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
-}
-#qr-corner-options .field-row { margin-bottom: 8px; }
-#qr-corner-options .field-row label { flex: 1; min-width: 0; }
-#qr-corner-options .field-row select { flex: 1; width: 100%; }
-#qr-corner-options .field-row input[type="text"] {
-  flex: 1; width: 100%; min-width: 0; text-align: left;
-}
-#qr-corner-options .qr-url-check { margin: 2px 0 0; }
-
 .seg {
   display: flex; gap: 3px; padding: 3px; margin-bottom: 10px;
   background: var(--bg); border: 1px solid var(--line); border-radius: 9px;
@@ -288,11 +277,6 @@ select {
 .seg.tight button { font-size: 12px; padding: 7px 4px; }
 .panel .hint + .seg { margin-top: 8px; }
 
-details summary {
-  cursor: pointer; font-size: 12px; text-transform: uppercase;
-  letter-spacing: 0.09em; color: var(--muted); margin-bottom: 10px;
-}
-details summary .hint { text-transform: none; letter-spacing: 0; margin-left: 6px; }
 #beats {
   width: 100%; font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.5;
   padding: 9px 10px; border-radius: 8px; resize: vertical; margin-bottom: 8px;
@@ -311,6 +295,27 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
 .dialog-head h2 { margin: 0; }
 dialog.small-dialog { width: min(390px, calc(100% - 32px)); }
 dialog.small-dialog .note { margin: 0 0 12px; }
+dialog.settings-dialog { width: min(560px, calc(100% - 32px)); max-height: 90vh; overflow: auto; }
+dialog.settings-dialog .note { margin: 0 0 12px; }
+dialog.settings-dialog input[type="file"] { padding: 8px; font-size: 13px; }
+dialog.settings-dialog input[type="file"]::file-selector-button {
+  font: inherit; font-size: 12px; padding: 5px 9px; margin-right: 10px;
+  border-radius: 7px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text); cursor: pointer;
+}
+#settings-status { margin: 0 0 12px; }
+.settings-section + .settings-section {
+  margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line);
+}
+.settings-section h3 {
+  font-size: 12px; margin: 0 0 10px; text-transform: uppercase;
+  letter-spacing: 0.09em; color: var(--muted);
+}
+.settings-section h3 .hint { text-transform: none; letter-spacing: 0; margin-left: 6px; }
+.stack select {
+  width: 100%; font: inherit; font-size: 14px; padding: 10px 11px; border-radius: 9px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--line);
+}
 
 .stack { display: grid; gap: 10px; margin-bottom: 12px; }
 .stack label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }

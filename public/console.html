@@ -13,6 +13,7 @@
       <span class="badge" id="conn">connecting</span>
       <span class="spacer"></span>
       <span class="badge" id="count">0 phones</span>
+      <button class="small" id="settings-button" title="Settings">Settings</button>
       <button class="small" id="show-check">Show check</button>
       <button class="small" id="host-lock">Lock</button>
       <button class="primary" id="open-join">Add phones</button>
@@ -92,25 +93,7 @@
           <button data-qr="corner" title="Bottom-right corner">Corner</button>
           <button data-qr="full">Full screen</button>
         </div>
-        <div class="hint" id="qr-hint">Corner puts the code in the bottom right and keeps the feed. Change its place and size below.</div>
-        <div id="qr-corner-options" hidden>
-          <div class="field-row qr-opt-row">
-            <label>Corner
-              <select id="qr-corner" aria-label="Corner QR position"></select>
-            </label>
-          </div>
-          <div class="field-row qr-opt-row">
-            <label>Size
-              <select id="qr-size" aria-label="Corner QR size"></select>
-            </label>
-          </div>
-          <div class="field-row qr-opt-row">
-            <label>Caption
-              <input id="qr-caption" type="text" maxlength="28" autocomplete="off" placeholder="No caption" aria-label="Corner QR caption" />
-            </label>
-          </div>
-          <label class="check qr-url-check"><input type="checkbox" id="qr-url-toggle" /> Show web address under the code</label>
-        </div>
+        <div class="hint" id="qr-hint">Corner puts the code in the bottom right and keeps the feed. Change its place, size, caption and web address in Settings.</div>
         <button class="small wide" id="clear-program">Clear</button>
       </section>
 
@@ -169,24 +152,10 @@
           <button data-video="on">Light + video</button>
         </div>
         <div class="hint" id="video-hint">No video from the phones. Best for many phones.</div>
-
-        <div class="hint left">Video quality</div>
-        <div class="seg tight" id="quality">
-          <button data-quality="low" class="on">Low</button>
-          <button data-quality="medium">Medium</button>
-          <button data-quality="high">High</button>
-        </div>
-        <div class="hint">Low is 640x480 at 15 fps. High is 1280x720 at 24 fps and needs strong Wi-Fi.</div>
+        <div class="hint">Video quality is in Settings.</div>
         <div class="hint">Use … on a phone tile to give it a name and a group number.</div>
       </section>
 
-      <section class="panel">
-        <details id="beats-box">
-          <summary>Beat list <span class="hint" id="beat-count"></span></summary>
-          <textarea id="beats" rows="4" spellcheck="false" placeholder="0, 500, 1000"></textarea>
-          <button class="small" id="make-beats">Rebuild from BPM</button>
-        </details>
-      </section>
     </aside>
   </div>
 
@@ -200,13 +169,77 @@
         <img id="qr-join" alt="QR code to join the light show" />
         <div class="cap">Scan to join</div>
       </div>
-      <ol class="steps">
+      <ol class="steps" id="join-steps">
         <li>Scan the code. The page installs the certificate and opens the show.</li>
         <li>On iPhone, turn the certificate on in <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b>.</li>
         <li>Allow the camera. The page starts by itself. Keep it open and unlocked.</li>
       </ol>
     </div>
     <p class="hint mono" id="join-url"></p>
+  </dialog>
+
+  <dialog id="settings-dialog" class="settings-dialog">
+    <div class="dialog-head">
+      <h2>Settings</h2>
+      <button class="small" id="close-settings" type="button">Close</button>
+    </div>
+    <div class="status" id="settings-status" hidden></div>
+    <section class="settings-section">
+      <h3>Domain</h3>
+      <p class="note" id="domain-current"></p>
+      <form id="domain-form">
+        <div class="stack">
+          <label>Domain name
+            <input id="domain-name" type="text" autocomplete="off" placeholder="show.example.com" spellcheck="false" />
+          </label>
+          <label>Certificate chain file
+            <input id="domain-cert" type="file" accept=".pem,.crt,.cer,.txt" />
+          </label>
+          <label>Private key file
+            <input id="domain-key" type="file" accept=".pem,.key,.txt" />
+          </label>
+        </div>
+        <p class="note" id="domain-help"></p>
+        <div class="status" id="domain-status" hidden></div>
+        <div class="btn-row">
+          <button class="primary" id="save-domain" type="submit">Save domain and restart</button>
+          <button id="use-local-domain" type="button">Use local certificate</button>
+        </div>
+      </form>
+    </section>
+    <section class="settings-section">
+      <h3>Join QR on output</h3>
+      <p class="note">These options apply when <b>Join QR on output</b> is set to <b>Corner</b> in the Output panel. Changes apply at once and are saved on this laptop.</p>
+      <div id="qr-corner-options">
+        <div class="stack">
+          <label>Corner
+            <select id="qr-corner" aria-label="Corner QR position"></select>
+          </label>
+          <label>Size
+            <select id="qr-size" aria-label="Corner QR size"></select>
+          </label>
+          <label>Caption
+            <input id="qr-caption" type="text" maxlength="28" autocomplete="off" placeholder="No caption" aria-label="Corner QR caption" />
+          </label>
+        </div>
+        <label class="check"><input type="checkbox" id="qr-url-toggle" /> Show web address under the code</label>
+      </div>
+    </section>
+    <section class="settings-section">
+      <h3>Video quality</h3>
+      <div class="seg tight" id="quality">
+        <button data-quality="low" class="on">Low</button>
+        <button data-quality="medium">Medium</button>
+        <button data-quality="high">High</button>
+      </div>
+      <p class="note">Low is 640x480 at 15 fps. High is 1280x720 at 24 fps and needs strong Wi-Fi. Changes apply at once and are saved on this laptop.</p>
+    </section>
+    <section class="settings-section">
+      <h3>Beat list <span class="hint" id="beat-count"></span></h3>
+      <p class="note">Type beat times in milliseconds from the start. A typed list stays until you press Rebuild from BPM or reload the page.</p>
+      <textarea id="beats" rows="4" spellcheck="false" placeholder="0, 500, 1000"></textarea>
+      <button class="small" id="make-beats">Rebuild from BPM</button>
+    </section>
   </dialog>
 
   <dialog id="check-dialog" class="check-dialog">

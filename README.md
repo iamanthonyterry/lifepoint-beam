@@ -2,7 +2,7 @@
 
 A local light show. Phones scan a QR code and become lights that blink on the beat. The host sees every phone camera on one dashboard and controls the tempo and the light.
 
-It runs on your laptop. It needs no internet.
+It runs on your laptop. In the default mode, it needs no internet.
 
 ## Run it
 
@@ -33,7 +33,7 @@ The `.dmg` appears in `dist/` (for example `dist/Lifepoint Beam-0.3.3-arm64.dmg`
 
 The build gives the app its own executable ID and a local network reason text. So macOS asks for permission for Lifepoint Beam alone, and shows the reason.
 
-On the first run, the app makes its own certificate, in the app's own folder under `~/Library/Application Support`.
+On the first run, the app makes its own certificate in `~/Library/Application Support/lifepoint-beam/certs`. You can set your own domain and public certificate in **Settings** in the app (see below). Then it uses your public certificate instead.
 
 If a server is already running from `npm start`, the app uses it instead of starting a second one.
 
@@ -55,7 +55,7 @@ On a phone, the dashboard address shows only a dark screen with the app name. Th
 
 - **Phones.** **Light only** turns off video from the phones. They still use the camera light, but they send no pictures, so the Wi-Fi stays free. Use this for many phones. **Light + video** turns the feeds back on. Keep that to a few phones.
 
-- **Video quality.** **Low** is 640x480 at 15 frames per second. **Medium** is 960x540 at 20. **High** is 1280x720 at 24. High looks best on the output, but it needs strong Wi-Fi. Start low and go up. If the Wi-Fi is slow, the phone sends fewer frames. It keeps the size you chose.
+- **Video quality** (in **Settings**). **Low** is 640x480 at 15 frames per second. **Medium** is 960x540 at 20. **High** is 1280x720 at 24. High looks best on the output, but it needs strong Wi-Fi. Start low and go up. If the Wi-Fi is slow, the phone sends fewer frames. It keeps the size you chose.
 
 - **Phone health.** A strip above the phones names the phones that need attention: offline, locked or in another app, not reporting, not clock synced, clock error over 40 ms, or using the screen light instead of the camera light. **Remove offline phones** takes every phone that is not connected out of the list. Active phones stay.
 
@@ -65,6 +65,8 @@ On a phone, the dashboard address shows only a dark screen with the app name. Th
 
 - **Host lock.** Press **Lock** in the top bar to set a PIN of 4 to 8 digits. Set the first PIN on the laptop itself. After that, another browser on the Wi-Fi must enter the PIN to open the dashboard, change the show or use the NDI feed. Phones still join and send video without the PIN. A wrong PIN makes the next try wait longer. The PIN is saved as a hash in the certificate folder, so it stays after a restart. Press **Locked** to remove the lock. If you forget the PIN, stop the server or app, delete `host-pin.json` from its `certs` folder, then start it again.
 
+- **Settings.** Press **Settings** in the top bar to set your own domain and public certificate, the corner join QR options, the video quality, and the beat list. See **Public-domain HTTPS** below for the domain steps. Only the laptop can change the domain settings.
+
 - **Tempo.** Set the BPM with the buttons or the field. 120 BPM is one beat every 500 ms. The beat list follows the BPM and the length.
 - **Start beats** sends one start time and the whole beat list to every phone.
 - **Calibrate** makes every phone blink once per second for 20 seconds. Watch them together. If they match, the clocks are good.
@@ -72,7 +74,7 @@ On a phone, the dashboard address shows only a dark screen with the app name. Th
 - **Lighting.** **Flash length** sets how long each flash lasts: 1/8, 1/4, 1/2, 3/4 beat, one full beat, or a fixed time in ms. Beat lengths follow the BPM. With **Follow clock** on, they follow the MIDI clock tempo. **Flashes per beat** sets 1, 2 or 4 flashes in each beat. 2 and 4 split the beat into equal parts. Patterns use the beat number, so all flashes in a beat follow the same pattern. Auto uses the camera light where it works and the screen where it does not. Screen only makes every phone use its screen. **Blink all** is a quick test.
 - **MIDI clock.** Press **Connect MIDI** and choose an input. **Follow clock** makes the phones start on MIDI Start, stop on MIDI Stop, and follow the MIDI clock tempo. The BPM field and flash length follow the clock. Turn Follow clock off to use Start beats, Calibrate and the BPM field again. **Flash all phones on MIDI notes** makes every phone flash once for each Note On message from the selected input. It uses the Lighting flash length, with at least 80 ms.
 - **MIDI on a laptop browser.** Web MIDI needs a secure page. The desktop app works. In a browser, open `http://127.0.0.1:8080/console` on the laptop. The dashboard at the `192.168.…` address is not a secure page, so it cannot use MIDI. Phones never use MIDI.
-- **Beat list.** Open it to see or type the beat times, in milliseconds from the start. A typed list stays until you press Rebuild from BPM.
+- **Beat list** (in **Settings**). Type the beat times, in milliseconds from the start. A typed list stays until you press Rebuild from BPM or reload the page.
 
 **Flip camera** switches the program phone between its front and back camera. It works only when the phones send video, because the front camera usually has no light.
 
@@ -80,9 +82,9 @@ On a phone, the dashboard address shows only a dark screen with the app name. Th
 
 **Output.** Click a tile to put that phone on the output. The tile gets a red border and a PROGRAM tag. **Open output window** opens a separate window with that feed, full screen. Open one window per screen and drag each one to the display you want. Click the window for fullscreen. **Clear** makes the output black.
 
-**Join QR on output.** Puts the join code on the main output, so people can scan it from the screen. **Corner** keeps the feed and puts the code in a small white card. Choose where the card goes (**Bottom right**, **Bottom left**, **Top right**, or **Top left**), its **Size** (**Small**, **Medium**, or **Large**), and its **Caption** (clear the caption for no text). Turn on **Show web address under the code** to put the join address below the caption. **Full screen** replaces the feed with a large code. Corner and full screen show on every output window and on NDI. Choose **Off** to go back to the feed alone.
+**Join QR on output.** Puts the join code on the main output, so people can scan it from the screen. **Corner** keeps the feed and puts the code in a small white card. **Full screen** replaces the feed with a large code. Corner and full screen show on every output window and on NDI. Choose **Off** to go back to the feed alone. Set the card place (**Bottom right**, **Bottom left**, **Top right**, or **Top left**), its **Size** (**Small**, **Medium**, or **Large**), its **Caption** (clear the caption for no text), and **Show web address under the code** in **Settings**. The corner options are saved on this laptop.
 
-Phones still need the certificate first, one time each. That code is in **Add phones**.
+In the default mode, phones still need the certificate first, one time each. That code is in **Add phones**. Public-domain HTTPS skips that step.
 
 **NDI.** Press **Start** next to NDI to publish the program feed as an NDI source called `Lifepoint Beam`. Any NDI receiver on the network sees it: NDI Studio Monitor, OBS, vMix, a switcher. Press **Stop** to remove it. NDI keeps running when you minimize or hide the dashboard window, so you can leave the output on the screen.
 
@@ -98,7 +100,7 @@ NDI only runs while the dashboard page is open. When you close the page, the sou
 
 ## Add a phone
 
-One code does the whole setup. Scan it and the page walks you through:
+In the default local-certificate mode, one code does the whole setup. Scan it and the page walks you through:
 
 1. **Install the certificate.** One tap downloads it.
 2. **Turn it on.** On iPhone this is Settings > General > About > Certificate Trust Settings. Android trusts it after the install.
@@ -110,7 +112,37 @@ You do this once per phone. After that, the same code opens the show straight aw
 
 The certificate is tied to the laptop address. If the laptop gets a new address, the app and the server make a new server certificate for that address under the same local authority. Phones that already installed the authority keep working. Run `./make-cert.sh` again only if the certificate folder is missing or you want a new authority; then install the new code on the phones again.
 
-If you want no setup at all, use a real domain name that points at the laptop address, with a real certificate from a public authority. Put that certificate in `certs/` as `server.crt` and `server.key`, and the phones will trust it with no install.
+### Public-domain HTTPS (no phone certificate)
+
+Phones can join with no certificate install. Use a real domain name that points at the laptop and a certificate from a public authority. Phones already trust that certificate. In this mode the server does not make or renew a local certificate, and it does not change your public certificate files.
+
+The easy way is in the app: press **Settings** in the top bar, enter the domain, choose the certificate chain file and the private key file, then press **Save domain and restart**. The app checks the domain, certificate, key and trust chain before it saves. It restarts the server and reloads the dashboard. Phones must scan the new code after the restart. Press **Use local certificate** to go back to the local certificate. In a web browser, restart the server yourself after you save. You can also put the files in place yourself, as below.
+
+What you need:
+
+1. **A domain name you control**, for example `show.example.com`.
+   - Add a DNS `A` record that points to the laptop's Wi-Fi address, for example `192.168.2.25`.
+   - Reserve that address on the router so it does not change.
+   - Use a public name. The app rejects IP addresses, `localhost`, and `.local` names. Public authorities cannot issue certificates for them.
+   - Every phone must be able to look up the name. With normal internet, this works. At a venue with no internet, add a DNS entry on the Wi-Fi router that maps the name to the laptop address.
+
+2. **A public certificate for that name**, for example from Let's Encrypt.
+   - Use a DNS challenge (DNS-01). The laptop does not need to be reachable from the internet.
+   - If you put the files in place yourself, save the certificate chain as `server.crt` and its private key as `server.key` in the cert folder:
+     - From source: `certs/` in this folder.
+     - Built app: `~/Library/Application Support/lifepoint-beam/certs/`.
+   - Put the full chain in `server.crt`, with the certificate for your domain first, then the intermediate certificate. Put the matching private key in `server.key`. A file with only the leaf certificate, or a self-signed certificate, does not pass the trust check.
+   - Set the domain with a file named `public-domain.txt` in the same cert folder. Put only the domain in it:
+     ```
+     show.example.com
+     ```
+     Or set `BEAM_PUBLIC_DOMAIN=show.example.com` before you start the server or app. The environment variable wins when both are set. When it is set, the app shows the domain as fixed and does not let you change it in **Settings**.
+
+3. **Start the server or app.** If you used **Settings** in the app, it restarts the server for you. Otherwise, start the server or app. It checks that the certificate covers the domain, is valid now, matches the key, and chains to a trusted public certificate authority. If something is wrong, it stops and says why. It does not change the certificate files. Do not run `make-cert.sh` in this mode. The script also refuses to replace the public certificate. An empty or unreadable `public-domain.txt` is an error, not a switch back to local mode.
+
+In this mode, the join QR code, the QR on the output, and the NDI QR code use `https://show.example.com:8443/join` (or your HTTPS port). Plain `http://` requests to `/join`, `/install`, or `/setup.html` go straight to that address, so the phone does not see the certificate setup page. The **Add phones** steps leave out the certificate steps. `/ca.crt` is not served.
+
+Renew the public certificate before it expires. Replace `server.crt` and `server.key`, then restart the server or app. Phones need no new setup.
 
 ## Show controls
 
@@ -175,9 +207,12 @@ This starts its own server on ports 19080 and 19443 with a temporary certificate
 - Beat flash lengths and fixed flash times show in the hint. Two flashes per beat land in the right windows, and patterns still change on beats.
 - A fake MIDI input measures clock tempo, follows MIDI Start and Stop, follows a live tempo change, flashes all phones on MIDI notes, and gives back the manual controls when Follow clock is turned off. The new MIDI routes also need the host PIN when locked.
 - When the laptop address changes, the server renews the phone certificate for the new address under the same local authority.
+- Public-domain HTTPS mode uses the configured domain and certificate, sends join links and the QR code straight to the public HTTPS address, skips the certificate setup page and CA download, and changes the **Add phones** steps.
+- Public-domain mode leaves the public certificate and local authority untouched when the laptop address changes. A missing, expired, wrong-name, mismatched, self-signed, or incomplete-chain public certificate stops the server without changing the files. `make-cert.sh` refuses to replace a public certificate, and an empty or unreadable `public-domain.txt` stops the server instead of falling back to local renewal.
+- The in-app **Settings** dialog saves a domain, certificate chain and private key, rejects bad domains, wrong keys, incomplete chains and other origins, starts in public mode after a restart, switches back to the local certificate, and stays read-only when `BEAM_PUBLIC_DOMAIN` is set. The app restart bridge and the server restart steps are also checked.
 - The health strip shows offline, hidden, unsynced, clock error and screen-light phones. **Remove offline phones** clears them.
 - The setup page opens the show when the phone trusts the certificate, and explains the two failure reasons: the certificate is not trusted yet, or the laptop cannot be reached.
-- The dashboard offers off, corner and full screen join QR, plus corner place, size, caption and web address options. **Open output window** opens a real output window that shows the selected corner QR and keeps the feed visible, follows the corner options and a switch to full screen, hides the QR when set to Off, and keeps a long caption inside the card.
+- The dashboard offers off, corner and full screen join QR. The corner place, size, caption and web address options, the video quality controls, and the beat list are in **Settings** and are not in the main sidebar. The QR options are saved for the next dashboard load, and the dialog shows feedback for changes made inside it. **Open output window** opens a real output window that shows the selected corner QR and keeps the feed visible, follows the corner options and a switch to full screen, hides the QR when set to Off, and keeps a long caption inside the card.
 - **Show check** lists all eight checks with Pass or Fail and a next step. It reports a blocked Local Network permission with a fix action, passes when phones, video, output, QR and NDI are ready, and fails cleanly with no phones. It fails for a loopback-only laptop address, screen-light or unsynced phones, weak clocks, video that does not arrive, a missing picture on the output, Join QR with no place to show it, and NDI with stalled frames.
 - The Local Network check reads the Mac default route, does not trust a VPN tunnel for the answer, and maps blocked, refused, timeout and no-network errors to the right result.
 - The host PIN locks other browsers and the NDI socket, refuses a wrong PIN, slows down repeated guesses, opens with the right one, and can be removed. The PIN file holds a hash, not the digits.
@@ -193,7 +228,10 @@ The Electron tests were made for this Mac. The MIDI checks use a fake MIDI input
 make-cert.sh        makes the local certificate
 server.mjs          the two servers (http 8080, https 8443)
 electron/main.cjs   the desktop app window
+electron/preload.cjs  the bridge from the dashboard to the app
+electron/server-lifecycle.cjs  the server restart steps
 electron/local-network.cjs  the macOS Local Network check
+electron/public-domain.cjs  public-domain HTTPS setting and certificate checks
 public/console.*    the host dashboard
 public/qr-options.js  shared join QR choices
 public/join.*       the phone page

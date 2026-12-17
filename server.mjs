@@ -2,11 +2,12 @@
 // Two servers:
 //   http  :8080  console on the laptop (no certificate warning) + certificate install page
 //   https :8443  phone page (phones need https before they give camera access)
+// With public-domain HTTPS, phones use a public certificate and skip the setup page.
 // The server passes only small text messages. Video goes phone -> laptop browser directly.
 
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { X509Certificate, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -17,16 +18,34 @@ import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import sharp from 'sharp';
 import { WebSocketServer } from 'ws';
+import publicDomainConfig from './electron/public-domain.cjs';
 
+const { PUBLIC_DOMAIN_FILE, certFile, keyFile, normalizePublicDomain, publicDomainFile, readPublicDomain, writePublicSettings, verifyPublicCert, verifyPublicTrust } = publicDomainConfig;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, 'public');
 // The desktop app keeps its certificates in the user data folder, outside the
 // app bundle, so it can write them.
 const CERT_DIR = process.env.BEAM_CERT_DIR || path.join(HERE, 'certs');
+const CERT_FILE = certFile(CERT_DIR);
+const KEY_FILE = keyFile(CERT_DIR);
 const HTTP_PORT = Number(process.env.PORT_HTTP || 8080);
 const HTTPS_PORT = Number(process.env.PORT_HTTPS || 8443);
 const LAN_IP = pickIp();
 const scrypt = promisify(scryptCallback);
+
+// Public-domain HTTPS uses a configured domain and a certificate from a public
+// authority. It skips the phone setup page and never makes a local certificate.
+const PUBLIC_SETTING = readPublicDomain(CERT_DIR);
+if (PUBLIC_SETTING.error) {
+  console.error(`\n  Public-domain HTTPS setting (${PUBLIC_SETTING.source}): ${PUBLIC_SETTING.error}\n`);
+  process.exit(1);
+}
+const PUBLIC_DOMAIN = PUBLIC_SETTING.domain;
+const PUBLIC_HTTPS = Boolean(PUBLIC_DOMAIN);
+const HTTPS_PORT_SUFFIX = HTTPS_PORT === 443 ? '' : `:${HTTPS_PORT}`;
+const PUBLIC_JOIN_URL = PUBLIC_HTTPS ? `https://${PUBLIC_DOMAIN}${HTTPS_PORT_SUFFIX}/join` : '';
+const JOIN_URL = PUBLIC_HTTPS ? PUBLIC_JOIN_URL : `https://${LAN_IP}:${HTTPS_PORT}/join`;
+const SETUP_URL = PUBLIC_HTTPS ? PUBLIC_JOIN_URL : `http://${LAN_IP}:${HTTP_PORT}/join`;
 
 // Addresses that belong to this laptop. The first host PIN may only be set from
 // one of them, so a guest on the Wi-Fi cannot lock the dashboard first.
@@ -34,6 +53,7 @@ const LOCAL_ADDRS = new Set(['127.0.0.1', '::1']);
 for (const addrs of Object.values(os.networkInterfaces())) {
   for (const a of addrs || []) if (a.family === 'IPv4') LOCAL_ADDRS.add(a.address);
 }
+const LOCAL_HOSTNAMES = new Set(['localhost', os.hostname().toLowerCase(), `${os.hostname().toLowerCase()}.local`]);
 
 const CLIENTS = new Map(); // id -> { id, ua, platform, caps, res|null, seen, index, name, group }
 const CONSOLES = new Set(); // open console event streams
@@ -79,6 +99,31 @@ function isHost(req) {
 function isLocalRequest(req) {
   const addr = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
   return LOCAL_ADDRS.has(addr);
+}
+
+// The dashboard uses a local address or the laptop host name. Reject other
+// Host names so a public site cannot use DNS rebinding to change the domain.
+function isLocalHost(req) {
+  const host = String(req.headers.host || '').toLowerCase();
+  if (!host) return false;
+  let hostname;
+  try {
+    hostname = new URL(`http://${host}`).hostname;
+  } catch {
+    return false;
+  }
+  hostname = hostname.replace(/^\[|\]$/g, '');
+  return LOCAL_ADDRS.has(hostname) || LOCAL_HOSTNAMES.has(hostname) || (Boolean(PUBLIC_DOMAIN) && hostname === PUBLIC_DOMAIN);
+}
+
+function isSameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
 }
 
 function grantHost(res) {
@@ -405,20 +450,29 @@ function json(res, code, body) {
   res.end(text);
 }
 
+function redirect(res, location) {
+  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+  res.end();
+}
+
 function readBody(req, limit = 256 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const parts = [];
     req.on('data', (chunk) => {
+      if (tooLarge) return;
       size += chunk.length;
       if (size > limit) {
+        tooLarge = true;
+        parts.length = 0;
         reject(new Error('body too large'));
-        req.destroy();
         return;
       }
       parts.push(chunk);
     });
     req.on('end', () => {
+      if (tooLarge) return;
       try {
         resolve(parts.length ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {});
       } catch (err) {
@@ -561,13 +615,22 @@ async function handle(req, res, scheme) {
   }
   // One code for the phones. Over plain http it opens the setup page, which
   // installs the certificate and then hands over to the show over https.
+  // Public-domain mode skips that page and goes straight to the public https URL.
   if (route === '/join') {
+    if (PUBLIC_HTTPS && scheme === 'http') return redirect(res, PUBLIC_JOIN_URL);
     return serveFile(res, path.join(PUBLIC_DIR, scheme === 'https' ? 'join.html' : 'setup.html'));
   }
   if (route === '/out') return serveFile(res, path.join(PUBLIC_DIR, 'out.html'));
-  if (route === '/install') return serveFile(res, path.join(PUBLIC_DIR, 'setup.html'));
+  if (route === '/install' || route === '/setup.html') {
+    if (PUBLIC_HTTPS) return redirect(res, PUBLIC_JOIN_URL);
+    return serveFile(res, path.join(PUBLIC_DIR, 'setup.html'));
+  }
 
   if (route === '/ca.crt') {
+    if (PUBLIC_HTTPS) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end('Public-domain HTTPS mode does not use a local certificate.');
+    }
     const file = path.join(CERT_DIR, 'ca.crt');
     if (!existsSync(file)) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -588,9 +651,10 @@ async function handle(req, res, scheme) {
       lanIp: LAN_IP,
       httpPort: HTTP_PORT,
       httpsPort: HTTPS_PORT,
+      publicDomain: PUBLIC_DOMAIN,
       consoleUrl: `http://${LAN_IP}:${HTTP_PORT}/console`,
-      joinUrl: `https://${LAN_IP}:${HTTPS_PORT}/join`,
-      setupUrl: `http://${LAN_IP}:${HTTP_PORT}/join`,
+      joinUrl: JOIN_URL,
+      setupUrl: SETUP_URL,
       settings: { ...settings },
       qualities: QUALITIES,
       locked: Boolean(hostAuth.hash),
@@ -635,6 +699,86 @@ async function handle(req, res, scheme) {
     (route === '/api/events' && url.searchParams.get('console') !== '1');
   if (route.startsWith('/api/') && !phoneApi && !isHost(req)) {
     return json(res, 401, { ok: false, error: 'locked' });
+  }
+
+  if (route === '/api/domain' && req.method === 'GET') {
+    return json(res, 200, {
+      mode: PUBLIC_HTTPS ? 'public' : 'local',
+      domain: PUBLIC_DOMAIN,
+      managedByEnv: PUBLIC_SETTING.source === 'BEAM_PUBLIC_DOMAIN',
+      local: isLocalRequest(req) && isLocalHost(req),
+      joinUrl: JOIN_URL,
+      certPresent: existsSync(CERT_FILE),
+      keyPresent: existsSync(KEY_FILE),
+    });
+  }
+
+  if (route === '/api/domain' && req.method === 'POST') {
+    if (!isLocalRequest(req) || !isLocalHost(req)) {
+      return json(res, 403, { ok: false, error: 'Change domain settings on the laptop.' });
+    }
+    if (!isSameOrigin(req)) {
+      return json(res, 403, { ok: false, error: 'Change domain settings from the Lifepoint Beam dashboard.' });
+    }
+    if (PUBLIC_SETTING.source === 'BEAM_PUBLIC_DOMAIN') {
+      return json(res, 409, {
+        ok: false,
+        error: 'The domain is set by BEAM_PUBLIC_DOMAIN. Remove that environment variable to change it here.',
+      });
+    }
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      const tooLarge = String(err?.message || '').includes('body too large');
+      return json(res, tooLarge ? 413 : 400, {
+        ok: false,
+        error: tooLarge ? 'The certificate or key file is too large.' : 'The request could not be read.',
+      });
+    }
+    if (body?.mode === 'local') {
+      try {
+        await unlink(publicDomainFile(CERT_DIR));
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          return json(res, 500, { ok: false, error: `Could not remove ${PUBLIC_DOMAIN_FILE}: ${err?.message || err}` });
+        }
+      }
+      return json(res, 200, { ok: true, mode: 'local' });
+    }
+    let domain;
+    try {
+      domain = normalizePublicDomain(body?.domain);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err.message });
+    }
+    if (!domain) {
+      return json(res, 400, { ok: false, error: 'Enter a domain name, for example show.example.com.' });
+    }
+    const certText = typeof body?.cert === 'string' ? body.cert.trim() : '';
+    const keyText = typeof body?.key === 'string' ? body.key.trim() : '';
+    let certPem;
+    let keyPem;
+    try {
+      if (certText) certPem = `${certText}\n`;
+      else if (existsSync(CERT_FILE)) certPem = await readFile(CERT_FILE, 'utf8');
+      else return json(res, 400, { ok: false, error: 'Choose the certificate chain file.' });
+      if (keyText) keyPem = `${keyText}\n`;
+      else if (existsSync(KEY_FILE)) keyPem = await readFile(KEY_FILE, 'utf8');
+      else return json(res, 400, { ok: false, error: 'Choose the private key file.' });
+    } catch (err) {
+      return json(res, 500, { ok: false, error: `Could not read the current certificate files: ${err?.message || err}` });
+    }
+    const checked = verifyPublicCert({ cert: certPem, key: keyPem, domain });
+    if (!checked.ok) return json(res, 400, { ok: false, error: checked.error });
+    const trusted = await verifyPublicTrust({ cert: certPem, key: keyPem, domain });
+    if (!trusted.ok) return json(res, 400, { ok: false, error: trusted.error });
+    try {
+      await writePublicSettings(CERT_DIR, { cert: certPem, key: keyPem, domain });
+    } catch (err) {
+      return json(res, 500, { ok: false, error: `Could not save the domain settings: ${err?.message || err}` });
+    }
+    return json(res, 200, { ok: true, mode: 'public', domain });
   }
 
   if (route === '/api/events') {
@@ -983,6 +1127,7 @@ function certCoversAddress(certFile, ip) {
 }
 
 function ensureLeafCert() {
+  if (PUBLIC_HTTPS) return;
   const certFile = path.join(CERT_DIR, 'server.crt');
   const keyFile = path.join(CERT_DIR, 'server.key');
   if (!existsSync(certFile) || !existsSync(keyFile)) return;
@@ -1058,16 +1203,39 @@ function ensureLeafCert() {
 
 // ---------- start ----------
 
-const certFile = path.join(CERT_DIR, 'server.crt');
-const keyFile = path.join(CERT_DIR, 'server.key');
-
-if (!existsSync(certFile) || !existsSync(keyFile)) {
-  console.error('\nNo certificate found. Run this first:\n\n  bash make-cert.sh\n');
-  process.exit(1);
+if (PUBLIC_HTTPS) {
+  if (!existsSync(CERT_FILE) || !existsSync(KEY_FILE)) {
+    console.error(`\n  Public-domain HTTPS is on for ${PUBLIC_DOMAIN}, but the public certificate or key is missing.`);
+    console.error(`  Put the public certificate chain in:\n    ${CERT_FILE}`);
+    console.error(`  and its private key in:\n    ${KEY_FILE}`);
+    console.error(`  Set the domain in ${path.join(CERT_DIR, PUBLIC_DOMAIN_FILE)} or BEAM_PUBLIC_DOMAIN.`);
+    console.error('  Local certificate creation is off in this mode. Do not run make-cert.sh.\n');
+    process.exit(1);
+  }
+  const certPem = await readFile(CERT_FILE);
+  const keyPem = await readFile(KEY_FILE);
+  const failPublicCert = (error) => {
+    console.error(`\n  Public-domain HTTPS for ${PUBLIC_DOMAIN} cannot start: ${error}`);
+    console.error(`  Check ${CERT_FILE} and ${KEY_FILE}.`);
+    console.error('  The files were not changed. Local certificate renewal is off in this mode.\n');
+    process.exit(1);
+  };
+  const checked = verifyPublicCert({ cert: certPem, key: keyPem, domain: PUBLIC_DOMAIN });
+  if (!checked.ok) failPublicCert(checked.error);
+  const trusted = await verifyPublicTrust({ cert: certPem, key: keyPem, domain: PUBLIC_DOMAIN });
+  if (!trusted.ok) failPublicCert(trusted.error);
+  const daysLeft = (checked.validTo - Date.now()) / (24 * 60 * 60 * 1000);
+  if (daysLeft <= 7) {
+    console.warn(`\n  Warning: the public certificate for ${PUBLIC_DOMAIN} expires in ${Math.max(1, Math.ceil(daysLeft))} day(s). Renew it before the show.\n`);
+  }
+} else {
+  if (!existsSync(CERT_FILE) || !existsSync(KEY_FILE)) {
+    console.error('\nNo certificate found. Run this first:\n\n  bash make-cert.sh\n');
+    process.exit(1);
+  }
+  ensureLeafCert();
 }
-
-ensureLeafCert();
-const tls = { cert: await readFile(certFile), key: await readFile(keyFile) };
+const tls = { cert: await readFile(CERT_FILE), key: await readFile(KEY_FILE) };
 
 const httpServer = createHttpServer((req, res) => {
   handle(req, res, 'http').catch((err) => {
@@ -1084,8 +1252,13 @@ const httpsServer = createHttpsServer(tls, (req, res) => {
 httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
   console.log(`\n  Lifepoint Beam - Phase 0 test\n`);
   console.log(`  Console (laptop):   http://${LAN_IP}:${HTTP_PORT}/console`);
-  console.log(`  Certificate page:   http://${LAN_IP}:${HTTP_PORT}/install`);
-  console.log(`  Phone page:         https://${LAN_IP}:${HTTPS_PORT}/join\n`);
+  if (PUBLIC_HTTPS) {
+    console.log(`  Phone page:         ${PUBLIC_JOIN_URL}`);
+    console.log(`  Public certificate: ${PUBLIC_DOMAIN} (no phone certificate install needed)\n`);
+  } else {
+    console.log(`  Certificate page:   http://${LAN_IP}:${HTTP_PORT}/install`);
+    console.log(`  Phone page:         ${JOIN_URL}\n`);
+  }
 });
 
 httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {

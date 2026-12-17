@@ -40,6 +40,19 @@ const clamp = (value, low, high, fallback) => {
 };
 
 function toast(message) {
+  const settingsDlg = document.getElementById('settings-dialog');
+  const settingsStatus = document.getElementById('settings-status');
+  if (settingsDlg?.open && settingsStatus) {
+    settingsStatus.textContent = message;
+    settingsStatus.className = 'status ok';
+    settingsStatus.hidden = false;
+    clearTimeout(settingsStatus._t);
+    settingsStatus._t = setTimeout(() => {
+      settingsStatus.hidden = true;
+      settingsStatus.textContent = '';
+    }, 2400);
+    return;
+  }
   toastEl.textContent = message;
   toastEl.classList.add('show');
   clearTimeout(toastEl._t);
@@ -60,6 +73,8 @@ function showLock(message = '') {
     consoleEvents.close();
     consoleEvents = null;
   }
+  const settingsDlg = document.getElementById('settings-dialog');
+  if (settingsDlg?.open) settingsDlg.close();
   // Locking also stops a MIDI clock driven show on this page. Phones finish
   // the short clock window they already have; no new windows are sent.
   if (midi.showOn) {
@@ -1142,16 +1157,49 @@ fillBtn.onclick = () => {
 // ---------- join code on the output ----------
 
 const qrButtons = [...document.querySelectorAll('#qr-mode button')];
-const qrCornerOptions = document.getElementById('qr-corner-options');
 const qrCornerEl = document.getElementById('qr-corner');
 const qrSizeEl = document.getElementById('qr-size');
 const qrCaptionEl = document.getElementById('qr-caption');
 const qrUrlToggle = document.getElementById('qr-url-toggle');
 const QR_TOASTS = { off: 'QR code off', full: 'QR code full screen' };
+const QR_STORAGE_KEY = 'beam-qr-options';
+
+function loadQrOptions() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(QR_STORAGE_KEY) || 'null');
+    if (!saved || typeof saved !== 'object') return { ...QR_DEFAULTS };
+    return {
+      corner: pickQrCorner(saved.corner),
+      size: pickQrSize(saved.size),
+      caption: cleanQrCaption(saved.caption ?? QR_DEFAULTS.caption),
+      showUrl: Boolean(saved.showUrl),
+    };
+  } catch {
+    return { ...QR_DEFAULTS };
+  }
+}
+
+function saveQrOptions() {
+  try {
+    localStorage.setItem(QR_STORAGE_KEY, JSON.stringify({
+      corner: state.qrCorner,
+      size: state.qrSize,
+      caption: state.qrCaption,
+      showUrl: state.qrShowUrl,
+    }));
+  } catch {
+    /* private mode */
+  }
+}
 
 function fillQrSelect(el, values, labels) {
   el.replaceChildren(...values.map((value) => new Option(labels[value], value)));
 }
+const savedQr = loadQrOptions();
+state.qrCorner = savedQr.corner;
+state.qrSize = savedQr.size;
+state.qrCaption = savedQr.caption;
+state.qrShowUrl = savedQr.showUrl;
 fillQrSelect(qrCornerEl, QR_CORNERS, QR_CORNER_OPTION_LABELS);
 fillQrSelect(qrSizeEl, QR_SIZES, QR_SIZE_LABELS);
 qrCornerEl.value = state.qrCorner;
@@ -1184,7 +1232,6 @@ function sendQrToOutputs() {
 function setQrMode(mode) {
   state.qrMode = QR_MODES.includes(mode) ? mode : 'off';
   for (const b of qrButtons) b.classList.toggle('on', b.dataset.qr === state.qrMode);
-  qrCornerOptions.hidden = state.qrMode !== 'corner';
   sendQrToOutputs();
 }
 
@@ -1193,6 +1240,7 @@ function readQrOptions() {
   state.qrSize = pickQrSize(qrSizeEl.value);
   state.qrCaption = cleanQrCaption(qrCaptionEl.value);
   state.qrShowUrl = Boolean(qrUrlToggle.checked);
+  saveQrOptions();
   sendQrToOutputs();
 }
 
@@ -1938,6 +1986,210 @@ const dialog = document.getElementById('join-dialog');
 document.getElementById('open-join').onclick = () => dialog.showModal();
 document.getElementById('close-join').onclick = () => dialog.close();
 
+// Public-domain HTTPS skips the certificate setup page, so the steps change.
+function setJoinSteps(info) {
+  const list = document.getElementById('join-steps');
+  if (!list) return;
+  const steps = info?.publicDomain
+    ? [
+        'Scan the code. The show opens with no setup.',
+        'Allow the camera when the phone asks.',
+        'Keep the phone on the same Wi-Fi as the laptop and keep the page open.',
+      ]
+    : [
+        'Scan the code. The page installs the certificate and opens the show.',
+        'On iPhone, turn the certificate on in <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b>.',
+        'Allow the camera. The page starts by itself. Keep it open and unlocked.',
+      ];
+  list.innerHTML = steps.map((text) => `<li>${text}</li>`).join('');
+}
+
+// ---------- settings ----------
+
+const settingsDialog = document.getElementById('settings-dialog');
+const settingsStatusEl = document.getElementById('settings-status');
+const domainForm = document.getElementById('domain-form');
+const domainCurrent = document.getElementById('domain-current');
+const domainNameInput = document.getElementById('domain-name');
+const domainCertInput = document.getElementById('domain-cert');
+const domainKeyInput = document.getElementById('domain-key');
+const domainHelp = document.getElementById('domain-help');
+const domainStatus = document.getElementById('domain-status');
+const saveDomainBtn = document.getElementById('save-domain');
+const useLocalBtn = document.getElementById('use-local-domain');
+let domainInfo = null;
+
+function setDomainStatus(text, kind = '') {
+  domainStatus.textContent = text;
+  domainStatus.className = 'status' + (kind ? ' ' + kind : '');
+  domainStatus.hidden = !text;
+}
+
+function setDomainFormEnabled(enabled) {
+  domainNameInput.disabled = !enabled;
+  domainCertInput.disabled = !enabled;
+  domainKeyInput.disabled = !enabled;
+  saveDomainBtn.disabled = !enabled;
+  useLocalBtn.disabled = !enabled;
+}
+
+function renderDomainInfo(info) {
+  domainInfo = info;
+  const managed = Boolean(info.managedByEnv);
+  const local = Boolean(info.local);
+  const canEdit = local && !managed;
+  const isPublic = info.mode === 'public';
+  if (managed) {
+    domainCurrent.textContent = 'This domain is set by BEAM_PUBLIC_DOMAIN. Remove that setting to change it here.';
+  } else if (isPublic) {
+    domainCurrent.textContent = `Public domain: ${info.domain}. Phones join at ${info.joinUrl}.`;
+  } else if (local) {
+    domainCurrent.textContent = 'Using the local certificate. Phones install the app certificate once.';
+  } else {
+    domainCurrent.textContent = 'Change domain settings on the laptop.';
+  }
+  domainNameInput.value = isPublic ? info.domain : '';
+  domainCertInput.value = '';
+  domainKeyInput.value = '';
+  useLocalBtn.hidden = !isPublic || !canEdit;
+  setDomainFormEnabled(canEdit);
+  if (managed) {
+    domainHelp.textContent = window.beamNative?.restartServer
+      ? 'The environment variable wins over the saved domain. Remove BEAM_PUBLIC_DOMAIN and open the app again to use this page.'
+      : 'The environment variable wins over the saved domain. Remove BEAM_PUBLIC_DOMAIN and restart the server to use this page.';
+  } else if (!local) {
+    domainHelp.textContent = 'Open the dashboard on the laptop to change the domain.';
+  } else {
+    const keep = isPublic
+      ? ' Leave a file empty to keep the current certificate files.'
+      : ' Choose the certificate chain file and the private key file.';
+    const restart = window.beamNative?.restartServer
+      ? ' The app restarts the server after you save.'
+      : ' Restart the server after you save.';
+    domainHelp.textContent =
+      'Point your domain at this laptop with a DNS A record. Use a public certificate from a service such as Let\'s Encrypt. Put the full public certificate chain in the certificate file.' +
+      keep +
+      ' Local mode needs the certificate setup on each phone.' +
+      restart;
+  }
+  setDomainStatus('');
+}
+
+async function openSettingsDialog() {
+  settingsDialog.showModal();
+  clearTimeout(settingsStatusEl._t);
+  settingsStatusEl.hidden = true;
+  settingsStatusEl.textContent = '';
+  domainCurrent.textContent = 'Loading...';
+  domainHelp.textContent = '';
+  setDomainFormEnabled(false);
+  setDomainStatus('');
+  try {
+    const r = await fetch('/api/domain', { cache: 'no-store' });
+    const info = await r.json();
+    if (r.status === 401) {
+      settingsDialog.close();
+      showLock();
+      return;
+    }
+    if (!r.ok) throw new Error(info.error || 'Could not read the domain settings.');
+    renderDomainInfo(info);
+  } catch (err) {
+    domainCurrent.textContent = 'Could not read the domain settings.';
+    setDomainStatus(err.message || 'Could not read the domain settings.', 'bad');
+  }
+}
+
+async function applyDomainChange(result) {
+  if (!settingsDialog.open) return;
+  if (!result?.ok) {
+    setDomainStatus(result?.error || 'Could not save the domain settings.', 'bad');
+    setDomainFormEnabled(Boolean(domainInfo?.local && !domainInfo?.managedByEnv));
+    return;
+  }
+  setDomainFormEnabled(false);
+  const native = window.beamNative;
+  if (native?.restartServer) {
+    setDomainStatus('Saved. Restarting the server...', 'ok');
+    let restarted = null;
+    try {
+      restarted = await native.restartServer();
+    } catch {
+      restarted = null;
+    }
+    if (restarted?.ok) return;
+    setDomainStatus(
+      restarted?.external
+        ? 'Saved. Restart the server to use the new domain.'
+        : 'Saved, but the server did not restart. Close and open the app again.',
+      'warn',
+    );
+    setDomainFormEnabled(true);
+    return;
+  }
+  setDomainStatus('Saved. Restart the server to use the new domain.', 'warn');
+  setDomainFormEnabled(true);
+}
+
+document.getElementById('settings-button').onclick = openSettingsDialog;
+document.getElementById('close-settings').onclick = () => settingsDialog.close();
+
+domainForm.onsubmit = async (event) => {
+  event.preventDefault();
+  if (!domainInfo || !domainInfo.local || domainInfo.managedByEnv) return;
+  const domain = domainNameInput.value.trim();
+  if (!domain) {
+    setDomainStatus('Enter a domain name, for example show.example.com.', 'bad');
+    domainNameInput.focus();
+    return;
+  }
+  setDomainFormEnabled(false);
+  setDomainStatus('Checking the domain and certificate...');
+  let cert = '';
+  let key = '';
+  try {
+    const certFile = domainCertInput.files?.[0];
+    const keyFile = domainKeyInput.files?.[0];
+    if (certFile) cert = await certFile.text();
+    if (keyFile) key = await keyFile.text();
+  } catch {
+    setDomainStatus('Could not read the selected file.', 'bad');
+    setDomainFormEnabled(true);
+    return;
+  }
+  const keepCurrent = domainInfo.mode === 'public';
+  if (!cert && (!keepCurrent || !domainInfo.certPresent)) {
+    setDomainStatus('Choose the certificate chain file.', 'bad');
+    setDomainFormEnabled(true);
+    return;
+  }
+  if (!key && (!keepCurrent || !domainInfo.keyPresent)) {
+    setDomainStatus('Choose the private key file.', 'bad');
+    setDomainFormEnabled(true);
+    return;
+  }
+  let out;
+  try {
+    out = await post('/api/domain', { mode: 'public', domain, cert, key });
+  } catch {
+    out = { ok: false, error: 'Could not reach the server.' };
+  }
+  await applyDomainChange(out);
+};
+
+useLocalBtn.onclick = async () => {
+  if (!domainInfo || !domainInfo.local || domainInfo.managedByEnv) return;
+  setDomainFormEnabled(false);
+  setDomainStatus('Switching to the local certificate...');
+  let out;
+  try {
+    out = await post('/api/domain', { mode: 'local' });
+  } catch {
+    out = { ok: false, error: 'Could not reach the server.' };
+  }
+  await applyDomainChange(out);
+};
+
 // ---------- host lock ----------
 
 const lockDialog = document.getElementById('lock-dialog');
@@ -2037,6 +2289,7 @@ async function startDashboard(given) {
   setQuality(info.settings?.quality || 'low');
   setPattern(info.settings?.pattern || 'all');
   setColor(info.settings?.color || 'white');
+  setJoinSteps(info);
   if (!qrImage) {
     qrImage = new Image();
     qrImage.src = `/qr?data=${encodeURIComponent(info.setupUrl)}&format=png&size=720`;

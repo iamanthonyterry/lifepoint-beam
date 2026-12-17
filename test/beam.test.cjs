@@ -2,7 +2,7 @@
 // It starts its own server on ports 19080 and 19443 with a temporary
 // certificate folder, so it does not touch the real show or its PIN.
 
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -13,6 +13,8 @@ const { X509Certificate } = require('node:crypto');
 const WebSocket = require('ws');
 const sharp = require('sharp');
 const { parseDefaultGateway, parseDefaultRoute, isTunnelInterface, classifyProbeError } = require('../electron/local-network.cjs');
+const { readPublicDomain, verifyPublicCert } = require('../electron/public-domain.cjs');
+const { restartServer } = require('../electron/server-lifecycle.cjs');
 const { readUuid, setUuid, appUuid, findUuidOffset } = require('../scripts/macho-uuid.cjs');
 
 const ROOT = path.join(__dirname, '..');
@@ -85,6 +87,22 @@ function newWindow(url, { backgroundThrottling = true, partition = '' } = {}) {
       nodeIntegration: false,
       backgroundThrottling,
       ...(partition ? { partition } : {}),
+    },
+  });
+  win.loadURL(url).catch(() => {});
+  return win;
+}
+
+function newAppWindow(url) {
+  const win = new BrowserWindow({
+    show: false,
+    width: 1000,
+    height: 760,
+    webPreferences: {
+      preload: path.join(ROOT, 'electron', 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
   win.loadURL(url).catch(() => {});
@@ -366,11 +384,869 @@ async function checkCertRenewal() {
   }
 }
 
+function opensslRun(args, cwd) {
+  const out = spawnSync('openssl', args, { cwd, encoding: 'utf8' });
+  if (out.status !== 0) throw new Error((out.stderr || out.stdout || 'openssl failed').trim());
+}
+
+// Make a test chain: root -> intermediate -> leaf for the domain. The server
+// test trusts the root with NODE_EXTRA_CA_CERTS. server.crt gets leaf +
+// intermediate, like a real fullchain file.
+function writePublicCert(certDir, domain, workDir) {
+  const base = path.join(workDir, 'public-chain');
+  fs.mkdirSync(base, { recursive: true });
+  const rootCnf = path.join(base, 'root.cnf');
+  const intCnf = path.join(base, 'intermediate.cnf');
+  const leafCnf = path.join(base, 'leaf.cnf');
+  fs.writeFileSync(
+    rootCnf,
+    '[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n[dn]\nCN = Beam Public Test Root\n' +
+      'O = Lifepoint Beam Public Test\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n',
+  );
+  fs.writeFileSync(
+    intCnf,
+    '[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = Beam Public Test Intermediate\nO = Lifepoint Beam Public Test\n' +
+      '[v3_ca]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n',
+  );
+  fs.writeFileSync(
+    leafCnf,
+    `[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = ${domain}\nO = Lifepoint Beam Public Test\n` +
+      `[v3_leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:${domain}\n`,
+  );
+  const rootKey = path.join(base, 'root.key');
+  const rootCert = path.join(base, 'root.crt');
+  const intKey = path.join(base, 'intermediate.key');
+  const intCsr = path.join(base, 'intermediate.csr');
+  const intCert = path.join(base, 'intermediate.crt');
+  const leafKey = path.join(base, 'leaf.key');
+  const leafCsr = path.join(base, 'leaf.csr');
+  const leafCert = path.join(base, 'leaf.crt');
+  opensslRun(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '30', '-keyout', rootKey, '-out', rootCert, '-config', rootCnf], base);
+  opensslRun(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-keyout', intKey, '-out', intCsr, '-config', intCnf], base);
+  opensslRun(['x509', '-req', '-in', intCsr, '-CA', rootCert, '-CAkey', rootKey, '-CAcreateserial', '-out', intCert, '-days', '30', '-sha256', '-extfile', intCnf, '-extensions', 'v3_ca'], base);
+  opensslRun(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-keyout', leafKey, '-out', leafCsr, '-config', leafCnf], base);
+  opensslRun(['x509', '-req', '-in', leafCsr, '-CA', intCert, '-CAkey', intKey, '-CAcreateserial', '-out', leafCert, '-days', '30', '-sha256', '-extfile', leafCnf, '-extensions', 'v3_leaf'], base);
+  const leafPem = fs.readFileSync(leafCert, 'utf8');
+  fs.copyFileSync(leafKey, path.join(certDir, 'server.key'));
+  fs.writeFileSync(path.join(certDir, 'server.crt'), leafPem + fs.readFileSync(intCert, 'utf8'));
+  return { rootFile: rootCert, leafPem };
+}
+
+function httpsGet(port, pathname, servername) {
+  return new Promise((resolve) => {
+    const req = https.get(
+      { host: '127.0.0.1', port, path: pathname, rejectUnauthorized: false, servername },
+      (res) => {
+        const peer = res.socket?.getPeerCertificate?.();
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          location: String(res.headers.location || ''),
+          body,
+          raw: peer?.raw ? Buffer.from(peer.raw) : Buffer.alloc(0),
+        }));
+      },
+    );
+    req.on('error', (err) => resolve({ status: 0, location: '', body: '', raw: Buffer.alloc(0), error: err.message }));
+    req.setTimeout(4000, () => req.destroy(new Error('timeout')));
+  });
+}
+
+async function checkPublicDomainMode() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beam-public-'));
+  const certDir = path.join(dir, 'certs');
+  const domain = 'show.example.com';
+  const publicHttpPort = 19083;
+  const publicHttpsPort = 19447;
+  const baseEnv = { ...process.env };
+  delete baseEnv.BEAM_PUBLIC_DOMAIN;
+  let proc = null;
+  let publicDash = null;
+
+  try {
+    fs.mkdirSync(certDir, { recursive: true });
+
+    // Settings: environment variable, file, and invalid values.
+    const envDomain = readPublicDomain('', { ...baseEnv, BEAM_PUBLIC_DOMAIN: '  Show.Example.COM.  ' });
+    const fileDir = path.join(dir, 'setting');
+    fs.mkdirSync(fileDir);
+    fs.writeFileSync(path.join(fileDir, 'public-domain.txt'), `${domain}\n`);
+    const fileDomain = readPublicDomain(fileDir, baseEnv);
+    const emptyDir = path.join(dir, 'setting-empty');
+    fs.mkdirSync(emptyDir);
+    fs.writeFileSync(path.join(emptyDir, 'public-domain.txt'), '   \n');
+    const emptySetting = readPublicDomain(emptyDir, baseEnv);
+    const unreadableDir = path.join(dir, 'setting-unreadable');
+    fs.mkdirSync(path.join(unreadableDir, 'public-domain.txt'), { recursive: true });
+    const unreadableSetting = readPublicDomain(unreadableDir, baseEnv);
+    const badValues = ['https://show.example.com', 'show.example.com:8443', '192.168.2.25', 'localhost', 'show.local'];
+    const badSettings = badValues.map((value) => readPublicDomain('', { ...baseEnv, BEAM_PUBLIC_DOMAIN: value }));
+    const settingsOk = envDomain.domain === domain && envDomain.error === '' &&
+      fileDomain.domain === domain && fileDomain.error === '' &&
+      emptySetting.domain === '' && emptySetting.error.includes('is empty') &&
+      unreadableSetting.domain === '' && Boolean(unreadableSetting.error) &&
+      badSettings.every((item) => item.domain === '' && Boolean(item.error));
+    check(
+      'public-domain setting accepts a domain and rejects bad values, empty or unreadable files',
+      settingsOk,
+      settingsOk ? domain : JSON.stringify({ envDomain, fileDomain, emptySetting, unreadableSetting, badSettings }),
+    );
+
+    // A local authority and leaf exist first, then the public certificate takes
+    // the leaf's place. Starting in public mode must not renew that leaf.
+    const local = spawnSync('bash', [path.join(ROOT, 'make-cert.sh'), '10.11.12.13'], {
+      cwd: ROOT,
+      env: { ...baseEnv, CERT_DIR: certDir },
+      encoding: 'utf8',
+    });
+    if (local.status !== 0) throw new Error('make-cert.sh failed: ' + (local.stderr || 'unknown error'));
+    const localKey = fs.readFileSync(path.join(certDir, 'server.key'));
+    const chain = writePublicCert(certDir, domain, dir);
+    fs.writeFileSync(path.join(certDir, 'public-domain.txt'), `${domain}\n`);
+    const publicCert = fs.readFileSync(path.join(certDir, 'server.crt'));
+    const publicKey = fs.readFileSync(path.join(certDir, 'server.key'));
+    const localCa = fs.readFileSync(path.join(certDir, 'rootCA.pem'));
+    const caCopy = fs.readFileSync(path.join(certDir, 'ca.crt'));
+
+    const goodCert = verifyPublicCert({ cert: publicCert, key: publicKey, domain });
+    const goodTo = goodCert.validTo || Date.now();
+    const goodFrom = goodCert.validFrom || Date.now();
+    const hasError = (result, text) => result.ok === false && String(result.error || '').includes(text);
+    const wrongName = verifyPublicCert({ cert: publicCert, key: publicKey, domain: 'other.example.com' });
+    const expired = verifyPublicCert({ cert: publicCert, key: publicKey, domain, now: goodTo + 1000 });
+    const early = verifyPublicCert({ cert: publicCert, key: publicKey, domain, now: goodFrom - 1000 });
+    const wrongKey = verifyPublicCert({ cert: publicCert, key: localKey, domain });
+    const certCheckOk = Boolean(goodCert.ok) &&
+      hasError(wrongName, 'does not cover') &&
+      hasError(expired, 'expired') &&
+      hasError(early, 'not valid yet') &&
+      hasError(wrongKey, 'does not match');
+    check(
+      'public certificate check needs the domain, valid dates and matching key',
+      certCheckOk,
+      certCheckOk ? String(new X509Certificate(publicCert).subjectAltName || '') : JSON.stringify({ goodCert, wrongName, expired, early, wrongKey }),
+    );
+
+    proc = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
+      cwd: dir,
+      env: {
+        ...baseEnv,
+        ELECTRON_RUN_AS_NODE: '1',
+        PORT_HTTP: String(publicHttpPort),
+        PORT_HTTPS: String(publicHttpsPort),
+        HOST_IP: '10.99.88.77',
+        BEAM_CERT_DIR: certDir,
+        BEAM_PIN_FILE: path.join(dir, 'host-pin.json'),
+        NODE_EXTRA_CA_CERTS: chain.rootFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log = '';
+    proc.stdout.on('data', (d) => { log += d; });
+    proc.stderr.on('data', (d) => { log += d; });
+    const pubHttp = `http://127.0.0.1:${publicHttpPort}`;
+    const expectedJoin = `https://${domain}:${publicHttpsPort}/join`;
+    const info = await waitFor(async () => {
+      try {
+        const res = await fetch(`${pubHttp}/api/info`, { cache: 'no-store' });
+        return res.ok ? await res.json() : false;
+      } catch {
+        return false;
+      }
+    }, 15000, 200);
+    const infoOk = Boolean(info) && info.publicDomain === domain &&
+      info.joinUrl === expectedJoin && info.setupUrl === expectedJoin;
+    check(
+      'public-domain mode uses the domain for join links and QR codes',
+      infoOk,
+      infoOk ? expectedJoin : `info=${JSON.stringify(info)} log=${log.trim().slice(-200)}`,
+    );
+
+    let joinRes = null;
+    let installRes = null;
+    let setupRes = null;
+    let caRes = null;
+    if (info) {
+      joinRes = await fetch(`${pubHttp}/join`, { redirect: 'manual', cache: 'no-store' });
+      installRes = await fetch(`${pubHttp}/install`, { redirect: 'manual', cache: 'no-store' });
+      setupRes = await fetch(`${pubHttp}/setup.html`, { redirect: 'manual', cache: 'no-store' });
+      caRes = await fetch(`${pubHttp}/ca.crt`, { cache: 'no-store' });
+    }
+    const skipOk = Boolean(joinRes && installRes && setupRes && caRes) &&
+      joinRes.status === 302 && joinRes.headers.get('location') === expectedJoin &&
+      installRes.status === 302 && installRes.headers.get('location') === expectedJoin &&
+      setupRes.status === 302 && setupRes.headers.get('location') === expectedJoin &&
+      caRes.status === 404;
+    check(
+      'public-domain mode skips the certificate setup page and CA download',
+      skipOk,
+      skipOk ? 'join, install and setup redirect to public https' : JSON.stringify({
+        join: joinRes && [joinRes.status, joinRes.headers.get('location')],
+        install: installRes && [installRes.status, installRes.headers.get('location')],
+        setup: setupRes && [setupRes.status, setupRes.headers.get('location')],
+        ca: caRes && caRes.status,
+      }),
+    );
+
+    const [httpsJoin, httpsSetup] = info ? await Promise.all([
+      httpsGet(publicHttpsPort, '/join', domain),
+      httpsGet(publicHttpsPort, '/setup.html', domain),
+    ]) : [null, null];
+    const expectedRaw = new X509Certificate(publicCert).raw;
+    const httpsOk = Boolean(httpsJoin) && httpsJoin.status === 200 &&
+      httpsJoin.body.includes('id="selfview"') && !httpsJoin.body.includes('Install certificate') &&
+      Buffer.compare(httpsJoin.raw, expectedRaw) === 0 &&
+      Boolean(httpsSetup) && httpsSetup.status === 302 && httpsSetup.location === expectedJoin;
+    check(
+      'public-domain HTTPS serves the join page with the configured certificate and skips setup',
+      httpsOk,
+      httpsOk ? `cert covers ${domain}` : JSON.stringify({ status: httpsJoin?.status, setup: httpsSetup?.status, error: httpsJoin?.error }),
+    );
+
+    const untouched = fs.existsSync(path.join(certDir, 'server.crt')) &&
+      Buffer.compare(publicCert, fs.readFileSync(path.join(certDir, 'server.crt'))) === 0 &&
+      Buffer.compare(publicKey, fs.readFileSync(path.join(certDir, 'server.key'))) === 0 &&
+      Buffer.compare(localCa, fs.readFileSync(path.join(certDir, 'rootCA.pem'))) === 0 &&
+      Buffer.compare(caCopy, fs.readFileSync(path.join(certDir, 'ca.crt'))) === 0 &&
+      !log.includes('Made a new phone certificate');
+    check(
+      'public-domain mode leaves the public certificate and local authority unchanged',
+      untouched,
+      untouched ? 'certificate, key and local authority bytes are the same' : log.trim().slice(-200),
+    );
+
+    publicDash = newWindow(`${pubHttp}/console`, { backgroundThrottling: false });
+    const joinPanel = await waitFor(async () => {
+      const data = await page(publicDash, `(() => ({
+        ready: !document.getElementById('app').hidden && document.getElementById('conn').textContent === 'live',
+        url: document.getElementById('join-url').textContent,
+        qr: document.getElementById('qr-join').src,
+        steps: document.getElementById('join-steps').textContent,
+        count: document.querySelectorAll('#join-steps li').length,
+      }))()`);
+      return data.ready && data.count === 3 && data.url ? data : false;
+    }, 8000, 150);
+    const qrData = joinPanel ? decodeURIComponent((joinPanel.qr.match(/[?&]data=([^&]+)/) || [])[1] || '') : '';
+    const panelOk = Boolean(joinPanel) && joinPanel.url === expectedJoin && qrData === expectedJoin &&
+      !/certificate/i.test(joinPanel.steps) && /Allow the camera/i.test(joinPanel.steps);
+    check(
+      'Add phones shows the public join link and steps without a certificate',
+      panelOk,
+      panelOk ? joinPanel.url : JSON.stringify(joinPanel),
+    );
+
+    publicDash.destroy();
+    publicDash = null;
+    proc.kill();
+    proc = null;
+    await sleep(250);
+
+    // A local certificate for another address must be rejected in public mode
+    // and must not be renewed, rewritten, or replaced.
+    const badDir = path.join(dir, 'bad');
+    const badCertDir = path.join(badDir, 'certs');
+    fs.mkdirSync(badCertDir, { recursive: true });
+    const badLocal = spawnSync('bash', [path.join(ROOT, 'make-cert.sh'), '10.11.12.13'], {
+      cwd: ROOT,
+      env: { ...baseEnv, CERT_DIR: badCertDir },
+      encoding: 'utf8',
+    });
+    if (badLocal.status !== 0) throw new Error('make-cert.sh failed for the bad cert check: ' + (badLocal.stderr || 'unknown error'));
+    const badCertBefore = fs.readFileSync(path.join(badCertDir, 'server.crt'));
+    const badCaBefore = fs.readFileSync(path.join(badCertDir, 'rootCA.pem'));
+    const badRun = spawnSync(process.execPath, [path.join(ROOT, 'server.mjs')], {
+      cwd: badDir,
+      env: {
+        ...baseEnv,
+        ELECTRON_RUN_AS_NODE: '1',
+        PORT_HTTP: '19084',
+        PORT_HTTPS: '19448',
+        HOST_IP: '10.99.88.77',
+        BEAM_CERT_DIR: badCertDir,
+        BEAM_PIN_FILE: path.join(badDir, 'host-pin.json'),
+        BEAM_PUBLIC_DOMAIN: domain,
+      },
+      encoding: 'utf8',
+      timeout: 6000,
+    });
+    const badOut = `${badRun.stderr || ''}${badRun.stdout || ''}`;
+    const mismatchOk = badRun.status !== 0 && !badRun.error && badOut.includes('does not cover') &&
+      Buffer.compare(badCertBefore, fs.readFileSync(path.join(badCertDir, 'server.crt'))) === 0 &&
+      Buffer.compare(badCaBefore, fs.readFileSync(path.join(badCertDir, 'rootCA.pem'))) === 0;
+    check(
+      'wrong public certificate stops the server without local renewal',
+      mismatchOk,
+      mismatchOk ? 'server exited and files are unchanged' : `status=${badRun.status}, error=${badRun.error?.message || ''}, out=${badOut.trim().slice(-200)}`,
+    );
+
+    // A missing public certificate must not cause a local certificate to be made.
+    const missingDir = path.join(dir, 'missing');
+    const missingCertDir = path.join(missingDir, 'certs');
+    fs.mkdirSync(missingDir, { recursive: true });
+    const missingRun = spawnSync(process.execPath, [path.join(ROOT, 'server.mjs')], {
+      cwd: missingDir,
+      env: {
+        ...baseEnv,
+        ELECTRON_RUN_AS_NODE: '1',
+        PORT_HTTP: '19085',
+        PORT_HTTPS: '19449',
+        HOST_IP: '10.99.88.77',
+        BEAM_CERT_DIR: missingCertDir,
+        BEAM_PIN_FILE: path.join(missingDir, 'host-pin.json'),
+        BEAM_PUBLIC_DOMAIN: domain,
+      },
+      encoding: 'utf8',
+      timeout: 6000,
+    });
+    const missingOut = `${missingRun.stderr || ''}${missingRun.stdout || ''}`;
+    const missingOk = missingRun.status !== 0 && !missingRun.error &&
+      /public certificate or key is missing/i.test(missingOut) &&
+      !fs.existsSync(path.join(missingCertDir, 'server.crt'));
+    check(
+      'missing public certificate stops the server without making a local certificate',
+      missingOk,
+      missingOk ? 'no certificate created' : `status=${missingRun.status}, out=${missingOut.trim().slice(-200)}`,
+    );
+
+    // A blank public-domain.txt must be an error, not a fallback that renews the
+    // public certificate with a local one.
+    const blankDir = path.join(dir, 'blank');
+    const blankCertDir = path.join(blankDir, 'certs');
+    fs.mkdirSync(blankCertDir, { recursive: true });
+    for (const name of ['server.crt', 'server.key', 'rootCA.pem', 'rootCA.key', 'ca.crt']) {
+      fs.copyFileSync(path.join(certDir, name), path.join(blankCertDir, name));
+    }
+    fs.writeFileSync(path.join(blankCertDir, 'public-domain.txt'), '   \n');
+    const blankCertBefore = fs.readFileSync(path.join(blankCertDir, 'server.crt'));
+    const blankRun = spawnSync(process.execPath, [path.join(ROOT, 'server.mjs')], {
+      cwd: blankDir,
+      env: {
+        ...baseEnv,
+        ELECTRON_RUN_AS_NODE: '1',
+        PORT_HTTP: '19086',
+        PORT_HTTPS: '19450',
+        HOST_IP: '10.99.88.77',
+        BEAM_CERT_DIR: blankCertDir,
+        BEAM_PIN_FILE: path.join(blankDir, 'host-pin.json'),
+      },
+      encoding: 'utf8',
+      timeout: 6000,
+    });
+    const blankOut = `${blankRun.stderr || ''}${blankRun.stdout || ''}`;
+    const blankOk = blankRun.status !== 0 && !blankRun.error && /is empty/i.test(blankOut) &&
+      Buffer.compare(blankCertBefore, fs.readFileSync(path.join(blankCertDir, 'server.crt'))) === 0;
+    check(
+      'empty public-domain.txt stops the server instead of renewing a local certificate',
+      blankOk,
+      blankOk ? 'server exited and the public certificate is unchanged' : `status=${blankRun.status}, error=${blankRun.error?.message || ''}, out=${blankOut.trim().slice(-200)}`,
+    );
+
+    // The full chain is required. Trust the test root, but leave out the
+    // intermediate: the TLS check must reject the incomplete leaf only.
+    const chainDir = path.join(dir, 'incomplete');
+    const chainCertDir = path.join(chainDir, 'certs');
+    fs.mkdirSync(chainCertDir, { recursive: true });
+    fs.writeFileSync(path.join(chainCertDir, 'server.crt'), chain.leafPem);
+    fs.writeFileSync(path.join(chainCertDir, 'server.key'), publicKey);
+    fs.writeFileSync(path.join(chainCertDir, 'public-domain.txt'), `${domain}\n`);
+    const chainCertBefore = fs.readFileSync(path.join(chainCertDir, 'server.crt'));
+    const chainRun = spawnSync(process.execPath, [path.join(ROOT, 'server.mjs')], {
+      cwd: chainDir,
+      env: {
+        ...baseEnv,
+        ELECTRON_RUN_AS_NODE: '1',
+        PORT_HTTP: '19087',
+        PORT_HTTPS: '19451',
+        HOST_IP: '10.99.88.77',
+        BEAM_CERT_DIR: chainCertDir,
+        BEAM_PIN_FILE: path.join(chainDir, 'host-pin.json'),
+        NODE_EXTRA_CA_CERTS: chain.rootFile,
+      },
+      encoding: 'utf8',
+      timeout: 6000,
+    });
+    const chainOut = `${chainRun.stderr || ''}${chainRun.stdout || ''}`;
+    const chainOk = chainRun.status !== 0 && !chainRun.error && /not trusted/i.test(chainOut) &&
+      /full public certificate chain/i.test(chainOut) &&
+      Buffer.compare(chainCertBefore, fs.readFileSync(path.join(chainCertDir, 'server.crt'))) === 0;
+    check(
+      'an incomplete public certificate chain stops the server',
+      chainOk,
+      chainOk ? 'leaf without intermediate was rejected' : `status=${chainRun.status}, error=${chainRun.error?.message || ''}, out=${chainOut.trim().slice(-200)}`,
+    );
+
+    // The local certificate script also refuses to replace a public certificate,
+    // even when public-domain.txt is empty.
+    const guardDir = path.join(dir, 'guard');
+    const guardCertDir = path.join(guardDir, 'certs');
+    fs.mkdirSync(guardCertDir, { recursive: true });
+    fs.writeFileSync(path.join(guardCertDir, 'public-domain.txt'), '');
+    const guard = spawnSync('bash', [path.join(ROOT, 'make-cert.sh'), '10.0.0.5'], {
+      cwd: ROOT,
+      env: { ...baseEnv, CERT_DIR: guardCertDir },
+      encoding: 'utf8',
+    });
+    const guardOk = guard.status !== 0 && /will not replace/.test(guard.stdout || '') &&
+      !fs.existsSync(path.join(guardCertDir, 'server.crt'));
+    check(
+      'make-cert.sh refuses to replace a public certificate',
+      guardOk,
+      guardOk ? 'local certificate script stopped' : `status=${guard.status}, out=${(guard.stdout || '') + (guard.stderr || '')}`,
+    );
+  } catch (err) {
+    check('public-domain mode checks run', false, err.message);
+  } finally {
+    if (publicDash) {
+      try { publicDash.destroy(); } catch { /* already gone */ }
+    }
+    if (proc) {
+      try { proc.kill(); } catch { /* already gone */ }
+    }
+    await sleep(250);
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* already gone */ }
+  }
+}
+
+async function checkDomainSettings() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beam-domain-'));
+  const certDir = path.join(dir, 'certs');
+  const domain = 'show.example.com';
+  const httpPort = 19088;
+  const httpsPort = 19452;
+  const envHttpPort = 19089;
+  const envHttpsPort = 19453;
+  const baseEnv = { ...process.env };
+  delete baseEnv.BEAM_PUBLIC_DOMAIN;
+  let proc = null;
+  let envProc = null;
+  let dash = null;
+  let envDash = null;
+  let restartCalls = 0;
+  ipcMain.handle('beam:restart-server', () => {
+    restartCalls += 1;
+    return { ok: true };
+  });
+
+  try {
+    fs.mkdirSync(certDir, { recursive: true });
+    const made = spawnSync('bash', [path.join(ROOT, 'make-cert.sh'), '10.11.12.13'], {
+      cwd: ROOT,
+      env: { ...baseEnv, CERT_DIR: certDir },
+      encoding: 'utf8',
+    });
+    if (made.status !== 0) throw new Error('make-cert.sh failed: ' + (made.stderr || 'unknown error'));
+    const localKey = fs.readFileSync(path.join(certDir, 'server.key'), 'utf8');
+    const publicSourceDir = path.join(dir, 'public-source');
+    fs.mkdirSync(publicSourceDir);
+    const chain = writePublicCert(publicSourceDir, domain, dir);
+    const publicCert = fs.readFileSync(path.join(publicSourceDir, 'server.crt'), 'utf8');
+    const publicKey = fs.readFileSync(path.join(publicSourceDir, 'server.key'), 'utf8');
+
+    const wsDir = path.join(dir, 'ws-guard');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const ws = spawnSync('bash', [path.join(ROOT, 'make-cert.sh'), '10.0.0.5'], {
+      cwd: ROOT,
+      env: { ...baseEnv, CERT_DIR: wsDir, BEAM_PUBLIC_DOMAIN: '   ' },
+      encoding: 'utf8',
+    });
+    const wsOk = ws.status === 0 && fs.existsSync(path.join(wsDir, 'server.crt'));
+    check(
+      'make-cert.sh ignores a whitespace-only BEAM_PUBLIC_DOMAIN',
+      wsOk,
+      wsOk ? 'local certificate made' : `status=${ws.status}, out=${(ws.stdout || '') + (ws.stderr || '')}`,
+    );
+
+    const start = (port, httpsPortValue, extraEnv = {}) => {
+      const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
+        cwd: dir,
+        env: {
+          ...baseEnv,
+          ELECTRON_RUN_AS_NODE: '1',
+          PORT_HTTP: String(port),
+          PORT_HTTPS: String(httpsPortValue),
+          HOST_IP: '10.99.88.77',
+          BEAM_CERT_DIR: certDir,
+          BEAM_PIN_FILE: path.join(dir, 'host-pin.json'),
+          NODE_EXTRA_CA_CERTS: chain.rootFile,
+          ...extraEnv,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let log = '';
+      child.stdout.on('data', (d) => { log += d; });
+      child.stderr.on('data', (d) => { log += d; });
+      return { child, log: () => log };
+    };
+    const waitInfo = (port) => waitFor(async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/info`, { cache: 'no-store' });
+        return res.ok ? await res.json() : false;
+      } catch {
+        return false;
+      }
+    }, 15000, 200);
+    const call = async (port, pathname, body, headers = {}) => {
+      const res = await fetch(`http://127.0.0.1:${port}${pathname}`, body === undefined
+        ? { headers, cache: 'no-store' }
+        : { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+      let data = null;
+      try { data = await res.json(); } catch { /* no body */ }
+      return { status: res.status, data };
+    };
+    const rawGet = (port, pathname, headers) => new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: pathname, method: 'GET', headers }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          let data = null;
+          try { data = JSON.parse(body); } catch { /* no body */ }
+          resolve({ status: res.statusCode, data });
+        });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    const stop = async (child) => {
+      if (!child) return;
+      try { child.kill(); } catch { /* already gone */ }
+      await sleep(250);
+    };
+    const waitDash = (win) => waitFor(async () => {
+      const data = await page(win, `({ ready: !document.getElementById('app').hidden && document.getElementById('conn').textContent === 'live', hasBtn: Boolean(document.getElementById('settings-button')) })`);
+      return data.ready && data.hasBtn ? data : false;
+    }, 8000, 150);
+    const openDialog = async (win) => {
+      await page(win, `document.getElementById('settings-button').click(); true`);
+      return waitFor(async () => {
+        const data = await page(win, `(() => ({
+          open: document.getElementById('settings-dialog').open,
+          current: document.getElementById('domain-current').textContent,
+          value: document.getElementById('domain-name').value,
+          nameDisabled: document.getElementById('domain-name').disabled,
+          saveDisabled: document.getElementById('save-domain').disabled,
+          localHidden: document.getElementById('use-local-domain').hidden,
+          certType: document.getElementById('domain-cert').type,
+          keyType: document.getElementById('domain-key').type,
+        }))()`);
+        return data.open && data.current && data.current !== 'Loading...' ? data : false;
+      }, 5000, 150);
+    };
+    const readStatus = (win) => page(win, `({ open: document.getElementById('settings-dialog').open, status: document.getElementById('domain-status').textContent, hidden: document.getElementById('domain-status').hidden })`);
+
+    // Start in local mode.
+    let run = start(httpPort, httpsPort);
+    proc = run.child;
+    const localInfo = await waitInfo(httpPort);
+    if (!localInfo) throw new Error('local settings server did not start: ' + run.log().trim().slice(-300));
+    const localDomainInfo = await call(httpPort, '/api/domain');
+    const localGetOk = localDomainInfo.status === 200 && localDomainInfo.data?.mode === 'local' &&
+      localDomainInfo.data?.domain === '' && localDomainInfo.data?.local === true &&
+      localDomainInfo.data?.managedByEnv === false && localDomainInfo.data?.certPresent === true &&
+      localDomainInfo.data?.keyPresent === true;
+    check(
+      'domain settings API reports local mode and can be edited on the laptop',
+      localGetOk,
+      localGetOk ? 'local mode' : JSON.stringify(localDomainInfo),
+    );
+
+    // Validation and safety checks must not change the local files.
+    const certPath = path.join(certDir, 'server.crt');
+    const keyPath = path.join(certDir, 'server.key');
+    const domainPath = path.join(certDir, 'public-domain.txt');
+    const beforeCert = fs.readFileSync(certPath);
+    const beforeKey = fs.readFileSync(keyPath);
+    const badDomain = await call(httpPort, '/api/domain', { mode: 'public', domain: 'localhost', cert: publicCert, key: publicKey });
+    const badName = await call(httpPort, '/api/domain', { mode: 'public', domain, cert: publicCert, key: localKey });
+    const badChain = await call(httpPort, '/api/domain', { mode: 'public', domain, cert: chain.leafPem, key: publicKey });
+    const badOrigin = await call(httpPort, '/api/domain', { mode: 'public', domain, cert: publicCert, key: publicKey }, { Origin: 'https://evil.example' });
+    const unchanged = Buffer.compare(beforeCert, fs.readFileSync(certPath)) === 0 &&
+      Buffer.compare(beforeKey, fs.readFileSync(keyPath)) === 0 && !fs.existsSync(domainPath);
+    const validationOk = badDomain.status === 400 && /public domain name/i.test(badDomain.data?.error || '') &&
+      badName.status === 400 && /does not match/i.test(badName.data?.error || '') &&
+      badChain.status === 400 && /not trusted/i.test(badChain.data?.error || '') &&
+      badOrigin.status === 403 && unchanged;
+    check(
+      'domain settings reject a bad domain, wrong key, incomplete chain and other origins without changing files',
+      validationOk,
+      validationOk ? 'all rejected' : JSON.stringify({ badDomain, badName, badChain, badOrigin, unchanged }),
+    );
+    const badHost = await rawGet(httpPort, '/api/domain', { Host: 'evil.example' });
+    const tooBig = await call(httpPort, '/api/domain', { mode: 'public', domain, cert: 'x'.repeat(300 * 1024), key: publicKey });
+    const guardOk = badHost.status === 200 && badHost.data?.local === false &&
+      tooBig.status === 413 && /too large/i.test(tooBig.data?.error || '');
+    check(
+      'domain settings reject a non-local host and an oversized file',
+      guardOk,
+      guardOk ? 'guards work' : JSON.stringify({ badHost, tooBig }),
+    );
+
+    // Local-mode dialog in the app window, with the real preload bridge.
+    dash = newAppWindow(`http://127.0.0.1:${httpPort}/console`);
+    if (!(await waitDash(dash))) throw new Error('local settings dashboard did not start');
+    const localDialog = await openDialog(dash);
+    const localDialogOk = Boolean(localDialog) && /local certificate/i.test(localDialog.current) &&
+      localDialog.value === '' && localDialog.localHidden === true && localDialog.saveDisabled === false &&
+      localDialog.certType === 'file' && localDialog.keyType === 'file';
+    check(
+      'Settings dialog shows local mode with domain and certificate file fields',
+      localDialogOk,
+      localDialogOk ? 'local dialog ready' : JSON.stringify(localDialog),
+    );
+
+    // A bad domain from the UI shows the server error and keeps the dialog open.
+    await page(dash, `(() => {
+      const certText = ${JSON.stringify(publicCert)};
+      const keyText = ${JSON.stringify(publicKey)};
+      const certDt = new DataTransfer();
+      certDt.items.add(new File([certText], 'fullchain.pem', { type: 'application/x-pem-file' }));
+      const certInput = document.getElementById('domain-cert');
+      certInput.files = certDt.files;
+      certInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const keyDt = new DataTransfer();
+      keyDt.items.add(new File([keyText], 'privkey.pem', { type: 'application/x-pem-file' }));
+      const keyInput = document.getElementById('domain-key');
+      keyInput.files = keyDt.files;
+      keyInput.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('domain-name').value = 'localhost';
+      document.getElementById('domain-form').requestSubmit();
+      return true;
+    })()`);
+    const uiError = await waitFor(async () => {
+      const data = await readStatus(dash);
+      return data.open && !data.hidden && /public domain name/i.test(data.status) ? data : false;
+    }, 5000, 150);
+    check('Settings dialog shows a validation error and stays open', Boolean(uiError), uiError?.status || 'no error shown');
+
+    // Save a valid public domain and files through the app window. The real
+    // preload bridge calls the test IPC handler, which stands in for the app
+    // restart and reload.
+    await page(dash, `(() => {
+      document.getElementById('domain-name').value = ${JSON.stringify(domain)};
+      document.getElementById('domain-form').requestSubmit();
+      return true;
+    })()`);
+    const uiSaved = await waitFor(async () => {
+      const data = await readStatus(dash);
+      return data.open && !data.hidden && /Restarting the server/i.test(data.status) ? data : false;
+    }, 8000, 150);
+    const savedDomain = fs.existsSync(domainPath) ? fs.readFileSync(domainPath, 'utf8').trim() : '';
+    const savedCert = fs.existsSync(certPath) ? fs.readFileSync(certPath, 'utf8').trim() : '';
+    const savedKey = fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf8').trim() : '';
+    const filesSaved = savedDomain === domain && savedCert === publicCert.trim() && savedKey === publicKey.trim() && restartCalls === 1;
+    check(
+      'Settings dialog saves a public domain and certificate files, then restarts through the app bridge',
+      Boolean(uiSaved) && filesSaved,
+      uiSaved ? `${uiSaved.status} (restart calls: ${restartCalls})` : `files saved: ${filesSaved}, restart calls: ${restartCalls}`,
+    );
+    dash.destroy();
+    dash = null;
+    await stop(proc);
+    proc = null;
+
+    // Restart in public mode: the saved domain and certificate are used.
+    run = start(httpPort, httpsPort);
+    proc = run.child;
+    const publicInfo = await waitInfo(httpPort);
+    const expectedJoin = `https://${domain}:${httpsPort}/join`;
+    const publicInfoOk = Boolean(publicInfo) && publicInfo.publicDomain === domain &&
+      publicInfo.joinUrl === expectedJoin && publicInfo.setupUrl === expectedJoin;
+    check(
+      'saved domain settings start the server in public-domain mode',
+      publicInfoOk,
+      publicInfoOk ? expectedJoin : `info=${JSON.stringify(publicInfo)} log=${run.log().trim().slice(-200)}`,
+    );
+    const publicDomainInfo = await call(httpPort, '/api/domain');
+    const publicGetOk = publicDomainInfo.status === 200 && publicDomainInfo.data?.mode === 'public' &&
+      publicDomainInfo.data?.domain === domain && publicDomainInfo.data?.local === true &&
+      publicDomainInfo.data?.managedByEnv === false;
+    check(
+      'domain settings API reports the saved public domain',
+      publicGetOk,
+      publicGetOk ? domain : JSON.stringify(publicDomainInfo),
+    );
+
+    // Public-mode dialog.
+    dash = newWindow(`http://127.0.0.1:${httpPort}/console`, { backgroundThrottling: false });
+    if (!(await waitDash(dash))) throw new Error('public settings dashboard did not start');
+    const publicDialog = await openDialog(dash);
+    const publicDialogOk = Boolean(publicDialog) && publicDialog.current.includes(domain) &&
+      publicDialog.value === domain && publicDialog.localHidden === false && publicDialog.saveDisabled === false;
+    check(
+      'Settings dialog shows the public domain and the local-certificate button',
+      publicDialogOk,
+      publicDialogOk ? publicDialog.current : JSON.stringify(publicDialog),
+    );
+
+    // Switch back to the local certificate through the UI.
+    await page(dash, `document.getElementById('use-local-domain').click(); true`);
+    const localSaved = await waitFor(async () => {
+      const data = await readStatus(dash);
+      return data.open && !data.hidden && /restart the server/i.test(data.status) ? data : false;
+    }, 8000, 150);
+    const domainFileGone = !fs.existsSync(domainPath);
+    check(
+      'Use local certificate removes the public-domain setting',
+      Boolean(localSaved) && domainFileGone,
+      localSaved ? localSaved.status : `public-domain.txt gone: ${domainFileGone}`,
+    );
+    dash.destroy();
+    dash = null;
+    await stop(proc);
+    proc = null;
+
+    // Restart in local mode: the server makes a local leaf again.
+    run = start(httpPort, httpsPort);
+    proc = run.child;
+    const backLocalInfo = await waitInfo(httpPort);
+    const backLocalCert = new X509Certificate(fs.readFileSync(certPath));
+    const backLocalOk = Boolean(backLocalInfo) && backLocalInfo.publicDomain === '' &&
+      Boolean(backLocalCert.checkIP('10.99.88.77')) && Boolean(backLocalCert.checkIP('127.0.0.1')) &&
+      Boolean(backLocalCert.checkHost('localhost'));
+    check(
+      'Use local certificate starts the server in local mode again',
+      backLocalOk,
+      backLocalOk ? String(backLocalCert.subjectAltName || 'local certificate') : `info=${JSON.stringify(backLocalInfo)} log=${run.log().trim().slice(-200)}`,
+    );
+    await stop(proc);
+    proc = null;
+
+    // Environment override: the UI and API must not change the domain.
+    const envCertDir = path.join(dir, 'env-certs');
+    fs.mkdirSync(envCertDir, { recursive: true });
+    fs.copyFileSync(path.join(publicSourceDir, 'server.crt'), path.join(envCertDir, 'server.crt'));
+    fs.copyFileSync(path.join(publicSourceDir, 'server.key'), path.join(envCertDir, 'server.key'));
+    envProc = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
+      cwd: dir,
+      env: {
+        ...baseEnv,
+        ELECTRON_RUN_AS_NODE: '1',
+        PORT_HTTP: String(envHttpPort),
+        PORT_HTTPS: String(envHttpsPort),
+        HOST_IP: '10.99.88.77',
+        BEAM_CERT_DIR: envCertDir,
+        BEAM_PIN_FILE: path.join(dir, 'host-pin.json'),
+        BEAM_PUBLIC_DOMAIN: domain,
+        NODE_EXTRA_CA_CERTS: chain.rootFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let envLog = '';
+    envProc.stdout.on('data', (d) => { envLog += d; });
+    envProc.stderr.on('data', (d) => { envLog += d; });
+    const envInfo = await waitInfo(envHttpPort);
+    if (!envInfo) throw new Error('env settings server did not start: ' + envLog.trim().slice(-300));
+    const envGet = await call(envHttpPort, '/api/domain');
+    const envPost = await call(envHttpPort, '/api/domain', { mode: 'local' });
+    const envOk = envGet.status === 200 && envGet.data?.managedByEnv === true &&
+      envGet.data?.mode === 'public' && envGet.data?.domain === domain &&
+      envPost.status === 409 && /BEAM_PUBLIC_DOMAIN/.test(envPost.data?.error || '') &&
+      !fs.existsSync(path.join(envCertDir, 'public-domain.txt'));
+    check(
+      'BEAM_PUBLIC_DOMAIN locks the domain settings and blocks changes',
+      envOk,
+      envOk ? 'locked by environment variable' : JSON.stringify({ envGet, envPost }),
+    );
+
+    envDash = newWindow(`http://127.0.0.1:${envHttpPort}/console`, { backgroundThrottling: false });
+    if (!(await waitDash(envDash))) throw new Error('env settings dashboard did not start');
+    const envDialog = await openDialog(envDash);
+    const envDialogOk = Boolean(envDialog) && /BEAM_PUBLIC_DOMAIN/.test(envDialog.current) &&
+      envDialog.nameDisabled === true && envDialog.saveDisabled === true && envDialog.localHidden === true;
+    check(
+      'Settings dialog is read-only when BEAM_PUBLIC_DOMAIN is set',
+      envDialogOk,
+      envDialogOk ? 'read-only' : JSON.stringify(envDialog),
+    );
+  } catch (err) {
+    check('domain settings checks run', false, err.message);
+  } finally {
+    ipcMain.removeHandler('beam:restart-server');
+    if (dash) { try { dash.destroy(); } catch { /* already gone */ } }
+    if (envDash) { try { envDash.destroy(); } catch { /* already gone */ } }
+    if (proc) { try { proc.kill(); } catch { /* already gone */ } }
+    if (envProc) { try { envProc.kill(); } catch { /* already gone */ } }
+    await sleep(250);
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* already gone */ }
+  }
+}
+
+async function checkServerRestart() {
+  let stopped = 0;
+  let ensured = 0;
+  let reloaded = 0;
+  let up = true;
+  const external = await restartServer({
+    hasServer: false,
+    stopServer: async () => { stopped += 1; },
+    serverIsUp: async () => true,
+    ensureServer: async () => { ensured += 1; return true; },
+    reload: () => { reloaded += 1; },
+  });
+  check(
+    'server restart leaves an external server alone',
+    external.ok === false && external.external === true && stopped === 0 && ensured === 0 && reloaded === 0,
+    JSON.stringify(external),
+  );
+
+  const success = await restartServer({
+    hasServer: true,
+    stopServer: async () => { stopped += 1; up = false; },
+    serverIsUp: async () => up,
+    ensureServer: async () => { ensured += 1; return true; },
+    reload: () => { reloaded += 1; },
+    wait: async () => {},
+    timeout: 50,
+  });
+  check(
+    'server restart stops the old server, starts a new one and reloads the window',
+    success.ok === true && stopped === 1 && ensured === 1 && reloaded === 1,
+    JSON.stringify({ success, stopped, ensured, reloaded }),
+  );
+
+  let ensureCalls = 0;
+  let reloadCalls = 0;
+  const stuck = await restartServer({
+    hasServer: true,
+    stopServer: async () => {},
+    serverIsUp: async () => true,
+    ensureServer: async () => { ensureCalls += 1; return true; },
+    reload: () => { reloadCalls += 1; },
+    wait: async () => {},
+    timeout: 20,
+  });
+  check(
+    'server restart stops when the old server does not stop',
+    stuck.ok === false && stuck.error === 'The old server did not stop.' && ensureCalls === 0 && reloadCalls === 0,
+    JSON.stringify(stuck),
+  );
+
+  const failed = await restartServer({
+    hasServer: true,
+    stopServer: async () => {},
+    serverIsUp: async () => false,
+    ensureServer: async () => false,
+    reload: () => { reloadCalls += 1; },
+    wait: async () => {},
+    timeout: 20,
+  });
+  check(
+    'server restart reports when the new server does not start',
+    failed.ok === false && failed.error === 'The server did not start.' && reloadCalls === 0,
+    JSON.stringify(failed),
+  );
+}
+
 async function run() {
   await app.whenReady();
   await startServer();
   check('test server starts', true);
   await checkCertRenewal();
+  await checkPublicDomainMode();
+  await checkDomainSettings();
+  await checkServerRestart();
 
   if (process.platform === 'darwin') {
     const stockExe = fs.readFileSync(process.execPath);
@@ -419,27 +1295,77 @@ async function run() {
   );
   check('dashboard opens without a PIN', Boolean(dashReady) && (await page(dash, `document.getElementById('lock').hidden`)));
 
+  // Start with clean QR options so saved values from an earlier run do not
+  // change the defaults check.
+  await page(dash, `localStorage.removeItem('beam-qr-options'); true`);
+  dash.webContents.reload();
+  await waitFor(
+    () => page(dash, `!document.getElementById('app').hidden && document.getElementById('conn').textContent === 'live'`),
+    8000,
+  );
+
   // ---------- join QR on the output ----------
 
   const qrControls = await page(dash, `(() => ({
     modes: [...document.querySelectorAll('#qr-mode button')].map((b) => b.dataset.qr),
     on: document.querySelector('#qr-mode button.on')?.dataset.qr || '',
     hint: document.getElementById('qr-hint')?.textContent || '',
+    optionsInSettings: document.getElementById('settings-dialog').contains(document.getElementById('qr-corner-options')),
     optionsHidden: document.getElementById('qr-corner-options').hidden,
+    qualityInSettings: document.getElementById('settings-dialog').contains(document.getElementById('quality')),
+    beatsInSettings: document.getElementById('settings-dialog').contains(document.getElementById('beats')),
+    sidebarHasQrOptions: Boolean(document.querySelector('.side #qr-corner-options')),
+    sidebarHasQuality: Boolean(document.querySelector('.side #quality')),
+    sidebarHasBeats: Boolean(document.querySelector('.side #beats')),
     corners: [...document.querySelectorAll('#qr-corner option')].map((o) => o.value),
     sizes: [...document.querySelectorAll('#qr-size option')].map((o) => o.value),
     caption: document.getElementById('qr-caption')?.value || '',
     showUrl: document.getElementById('qr-url-toggle')?.checked,
   }))()`);
   check(
-    'dashboard offers off, corner and full screen join QR with corner options',
+    'dashboard offers off, corner and full screen join QR, with QR options, video quality and beat list in Settings',
     JSON.stringify(qrControls.modes) === JSON.stringify(['off', 'corner', 'full']) && qrControls.on === 'off' &&
-      qrControls.hint.includes('bottom right') && qrControls.optionsHidden === true &&
+      qrControls.hint.includes('bottom right') && qrControls.hint.includes('Settings') &&
+      qrControls.optionsInSettings && !qrControls.optionsHidden &&
+      qrControls.qualityInSettings && qrControls.beatsInSettings &&
+      !qrControls.sidebarHasQrOptions && !qrControls.sidebarHasQuality && !qrControls.sidebarHasBeats &&
       JSON.stringify(qrControls.corners) === JSON.stringify(['br', 'bl', 'tr', 'tl']) &&
       JSON.stringify(qrControls.sizes) === JSON.stringify(['small', 'medium', 'large']) &&
       qrControls.caption === 'Scan to join' && qrControls.showUrl === false,
     JSON.stringify(qrControls),
   );
+
+  await page(dash, `document.getElementById('settings-button').click(); true`);
+  const settingsSections = await waitFor(() => page(dash, `(() => {
+    const dlg = document.getElementById('settings-dialog');
+    const opts = document.getElementById('qr-corner-options');
+    const quality = document.getElementById('quality');
+    const beats = document.getElementById('beats');
+    return dlg.open && dlg.contains(opts) && dlg.contains(quality) && dlg.contains(beats) &&
+      getComputedStyle(opts).display !== 'none' && getComputedStyle(quality).display !== 'none' &&
+      getComputedStyle(beats).display !== 'none';
+  })()`), 4000);
+  check('Settings dialog shows the join QR options, video quality and beat list controls', Boolean(settingsSections));
+  await page(dash, `(() => {
+    document.querySelector('#quality button[data-quality="low"]').click();
+    const corner = document.getElementById('qr-corner');
+    corner.value = 'bl';
+    corner.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  const settingsFeedback = await waitFor(() => page(dash, `(() => {
+    const status = document.getElementById('settings-status');
+    return !status.hidden && status.textContent.includes('Video: Low');
+  })()`), 3000);
+  check('Settings dialog shows feedback for changes made inside it', Boolean(settingsFeedback));
+  await page(dash, `(() => {
+    const corner = document.getElementById('qr-corner');
+    corner.value = 'br';
+    corner.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await page(dash, `document.getElementById('close-settings').click(); true`);
+  await waitFor(() => page(dash, `!document.getElementById('settings-dialog').open`), 2000);
 
   // Keep the real output window hidden during the test.
   dash.webContents.setWindowOpenHandler(() => ({
@@ -454,11 +1380,12 @@ async function run() {
   await page(dash, `document.querySelector('#qr-mode button[data-qr="corner"]').click()`);
   const cornerSelected = await waitFor(() => page(dash, `(() => {
     const opts = document.getElementById('qr-corner-options');
+    const dlg = document.getElementById('settings-dialog');
     return document.querySelector('#qr-mode button[data-qr="corner"]').classList.contains('on') &&
       !document.querySelector('#qr-mode button[data-qr="off"]').classList.contains('on') &&
-      !opts.hidden && getComputedStyle(opts).display !== 'none';
+      dlg.contains(opts) && !opts.hidden;
   })()`), 2000);
-  check('dashboard selects the corner join QR and shows its options', Boolean(cornerSelected));
+  check('dashboard selects the corner join QR and keeps its options in Settings', Boolean(cornerSelected));
 
   const beforeOpen = new Set(BrowserWindow.getAllWindows());
   await page(dash, `document.getElementById('new-output').click()`);
@@ -546,6 +1473,13 @@ async function run() {
     Boolean(cornerCustom) && cornerCustom.w > defaultCornerWidth * 1.2 && cornerCustom.h > 0,
     cornerCustom ? `${cornerCustom.w}x${cornerCustom.h}, ${cornerCustom.left}px from left, ${cornerCustom.bottom}px from bottom, ${cornerCustom.url}` : 'not updated',
   );
+  const qrStored = await page(dash, `JSON.parse(localStorage.getItem('beam-qr-options') || '{}')`);
+  check(
+    'corner QR options are saved for the next dashboard load',
+    qrStored.corner === 'bl' && qrStored.size === 'large' &&
+      qrStored.caption === 'Scan for lights' && qrStored.showUrl === true,
+    JSON.stringify(qrStored),
+  );
 
   // Top-right corner with no caption.
   await page(dash, `(() => {
@@ -622,16 +1556,14 @@ async function run() {
       text.textContent.includes('Scan to join the light show') && !text.hidden &&
       !url.hidden && url.textContent.includes('/join');
   })()`), 3000);
-  const fullOptsHidden = await waitFor(() => page(dash, `document.getElementById('qr-corner-options').hidden`), 2000);
-  check('dashboard Full screen switches the output window', Boolean(fullView) && Boolean(fullOptsHidden));
+  check('dashboard Full screen switches the output window', Boolean(fullView));
 
   await page(dash, `document.querySelector('#qr-mode button[data-qr="off"]').click()`);
   const offView = outWin && await waitFor(() => page(outWin, `(() => {
     const qr = document.getElementById('qr');
     return qr.hidden && !qr.classList.contains('corner') && document.getElementById('empty').style.display === 'flex';
   })()`), 3000);
-  const offOptsHidden = await waitFor(() => page(dash, `document.getElementById('qr-corner-options').hidden`), 2000);
-  check('dashboard Off hides the join QR on the output window', Boolean(offView) && Boolean(offOptsHidden));
+  check('dashboard Off hides the join QR on the output window', Boolean(offView));
   outWin?.destroy();
   await sleep(200);
 

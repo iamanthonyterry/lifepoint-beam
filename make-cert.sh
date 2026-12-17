@@ -5,6 +5,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+DIR="${CERT_DIR:-certs}"
+
+# A public certificate must not be replaced by a local one. Remove the domain
+# setting first to go back to local certificates.
+PUBLIC_DOMAIN="${BEAM_PUBLIC_DOMAIN:-}"
+if [ -n "${PUBLIC_DOMAIN//[[:space:]]/}" ] || [ -e "$DIR/public-domain.txt" ]; then
+  echo "Public-domain HTTPS is on. make-cert.sh will not replace the public certificate."
+  echo "To go back to a local certificate, remove $DIR/public-domain.txt and unset BEAM_PUBLIC_DOMAIN."
+  exit 1
+fi
+
 IP="${1:-${HOST_IP:-}}"
 if [ -z "$IP" ]; then
   IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
@@ -22,7 +33,6 @@ if [ -z "$IP" ]; then
 fi
 
 echo "Address for the certificate: $IP"
-DIR="${CERT_DIR:-certs}"
 mkdir -p "$DIR"
 
 # --- The local authority. Phones install this once. ---
